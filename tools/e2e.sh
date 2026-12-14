@@ -40,7 +40,7 @@ export LC_ALL=C
 
 CLONE=/home/adlf/Desktop/all_the_mods_10_rust_rewrite
 PORT=$CLONE/ports/mininggadgets
-PIN_BIN=$CLONE/ports/_shared/bin/horizon-1d63e0a5
+PIN_BIN=$CLONE/ports/_shared/bin/horizon-7ec3f5b
 CTL=${CTL:-$PIN_BIN/horizon-ctl}
 # A launcher-built game carrying this package (see the header). There is no
 # default: `tools/horizon.py build` produced a game with a `mixins/` bundle, a
@@ -134,7 +134,7 @@ launch() { # launch [WORLD]
     rm -f "$SOCK"
     cd "$SCRATCH"
     "$CTL" --socket "$SOCK" launch \
-        --game "$GAME" --world "$world" --seed 20261105 --creative --headless --wait \
+        --game "$GAME" --world "$world" --seed 20261105 --creative --offscreen --wait \
         --resources "$RES" >/dev/null
     ctl wait-ready 120
     # The package is compiled into the game: its ids are the proof it loaded, and
@@ -185,8 +185,14 @@ echo "== launch (The End arena, content + native bundle) =="
 launch
 arena
 
+# Survival: a creative break drops nothing (the player-authorized path is vanilla's, and the shot now
+# goes through it), and the drop is what phase A counts.
+ctl command "gamemode survival" >/dev/null
+ctl wait 4 >/dev/null
+
 echo "== give the gadget and charge it =="
-ctl give mininggadgets:mininggadget 1 >/dev/null
+ctl give mininggadgets:mininggadget 1 >/dev/null \
+    || fail "this game does not know mininggadgets:mininggadget (the control leg is the same Nightly without the package)"
 ctl wait 4 >/dev/null
 ctl select mininggadgets:mininggadget >/dev/null
 ctl wait 4 >/dev/null
@@ -284,6 +290,66 @@ f_block=$(block_name $((X0 + 2)) 101 0)
 expect_energy 0
 echo "  block $((X0 + 2)),101,0 still $f_block"
 
+echo "== G: the shot's cooldown is enforced on the click route =="
+# Obsidian is hardness 50, so the shot's own cooldown (the dig time) is 187 ticks: a second click
+# inside it must not spend energy or break anything. 0.2.0 fired anyway (the block-click hook ran
+# before Horizon's item cooldown check).
+# A clear lane at z=-3: phase D's wall stands at x=202, z=-1..1 and would block the aim. The player
+# moves into that lane, aligned with it (cell z=-3 is centred on -2.5).
+GX1=$((X0 + 2)); GX2=$((X0 + 3))
+GZ=-3
+ctl command "execute in minecraft:the_end run tp @s $X0.5 101 $((GZ + 1)).5" >/dev/null
+ctl wait 10 >/dev/null
+ctl command "execute in minecraft:the_end run setblock $GX1 101 $GZ minecraft:obsidian" >/dev/null
+ctl command "execute in minecraft:the_end run setblock $GX2 101 $GZ minecraft:stone" >/dev/null
+ctl wait 4 >/dev/null
+# Phase D's size_1 + range 3 must go: this phase measures one block's 200 FE and one shot's cooldown.
+say "mininggadgets upgrade clear"
+ctl wait 12 >/dev/null
+say "mininggadgets energy 10000"
+ctl wait 12 >/dev/null
+clear_cobble
+fire_at $GX1 101 $GZ
+g1_block=$(block_name $GX1 101 $GZ)
+[ "$g1_block" = "minecraft:air" ] || fail "the obsidian shot broke nothing (got '$g1_block')"
+expect_energy 9800
+fire_at $GX2 101 $GZ
+g2_block=$(block_name $GX2 101 $GZ)
+[ "$g2_block" = "minecraft:stone" ] || fail "a shot inside the cooldown broke the second block ($g2_block)"
+expect_energy 9800
+echo "  second click inside the 187-tick cooldown: block $GX2,101,$GZ still $g2_block, buffer untouched"
+ctl wait 200 >/dev/null
+fire_at $GX2 101 $GZ
+g3_block=$(block_name $GX2 101 $GZ)
+[ "$g3_block" = "minecraft:air" ] || fail "the shot after the cooldown broke nothing (got '$g3_block')"
+expect_energy 9600
+echo "  after the cooldown: block $GX2,101,$GZ -> $g3_block, one more 200 FE paid"
+
+echo "== H: a game-master block is left alone, per target, in survival =="
+# A survival player may not break a command block (`canUseGameMasterBlocks`), and the laser's targets
+# went through the actor-free destroy path, which never checked it.
+ctl command "gamemode survival" >/dev/null
+ctl wait 4 >/dev/null
+HX1=$((X0 + 4)); HX2=$((X0 + 4)); HZ=-3; HZ2=-4
+ctl command "execute in minecraft:the_end run setblock $HX1 101 $HZ minecraft:command_block" >/dev/null
+ctl command "execute in minecraft:the_end run setblock $HX2 101 $HZ2 minecraft:stone" >/dev/null
+ctl wait 4 >/dev/null
+say "mininggadgets energy 10000"
+ctl wait 12 >/dev/null
+clear_cobble
+fire_at $HX1 101 $HZ
+h1_block=$(block_name $HX1 101 $HZ)
+[ "$h1_block" = "minecraft:command_block" ] || fail "the shot removed a command block in survival (got '$h1_block')"
+expect_energy 10000
+echo "  command block $HX1,101,$HZ still $h1_block, nothing paid"
+fire_at $HX2 101 $HZ2
+h2_block=$(block_name $HX2 101 $HZ2)
+[ "$h2_block" = "minecraft:air" ] || fail "the shot did not break the ordinary block beside it (got '$h2_block')"
+expect_energy 9800
+echo "  ordinary block $HX2,101,$HZ2 -> $h2_block, one 200 FE paid (the shot still works in survival)"
+ctl command "gamemode creative" >/dev/null
+ctl wait 4 >/dev/null
+
 if [ -n "$CONTROL_GAME" ]; then
     echo "== control: the same ids are unknown on an unmodded game =="
     [ -x "$CONTROL_GAME" ] || fail "missing CONTROL_GAME: $CONTROL_GAME"
@@ -299,4 +365,4 @@ if [ -n "$CONTROL_GAME" ]; then
     echo "  items: none"
 fi
 
-echo "PASS: the laser broke the aimed stone block and dropped its cobblestone for 200 FE, left a chest and bedrock alone, mined a 3 x 3 face for 1,800 FE, refused an underfunded plane and an empty buffer, and every control left the buffer untouched"
+echo "PASS: the laser broke the aimed stone block and dropped its cobblestone for 200 FE, left a chest and bedrock alone, mined a 3 x 3 face for 1,800 FE, refused an underfunded plane and an empty buffer, a second click inside the shot's cooldown broke nothing and paid nothing, a command block stayed while the ordinary block beside it broke in survival, and every control left the buffer untouched"

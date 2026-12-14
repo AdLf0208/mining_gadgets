@@ -13,7 +13,7 @@
 # Local-only until the maintainer approves publishing (ARCHITECTURE.md §8).
 id = "mininggadgets"
 name = "Mining Gadgets"
-version = "0.2.0"
+version = "0.2.2"
 description = """A port of Mining Gadgets for Horizon, slice 1: the Mining Gadget, a laser that mines the
 block you aim at — or, with a size upgrade, the plane of the aimed face — and pays 200 FE plus every
 active upgrade's own price per block out of its 1,000,000 FE buffer. The charge is a real
@@ -33,5 +33,5 @@ capabilities = ["registries"]
 
 [native]
 game = "26.3"
-horizon = "0b14f8acfd97fa2c750e42795249dcc981178ca4"
+horizon = "7ec3f5b46c2cd06bff377e8080bffef3e7edff19"
 mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"

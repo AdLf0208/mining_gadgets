@@ -60,12 +60,15 @@ is the brief.
   efficiency 1..5 = 10/20/30/40/50); a `battery_creative` makes it 0. A shot
   needs `cost * range * range` in the buffer before it starts (`canMine`), then
   pays `cost` **per block actually broken**.
-- **The break.** `native_machine_destroy_block(pos, Some(&tool), false)` — the
-  engine's `Level.destroyBlock(pos, true)` with the loot rolled for `tool`,
-  which is a gadget stack carrying the upgrades' own enchantments
-  (`minecraft:silk_touch`, `minecraft:fortune <tier>`), exactly what upstream
-  builds in `RenderBlockTileEntity.removeBlock`. Drops pop as item entities (no
-  Magnet yet).
+- **The break.** 0.2.1 uses the **player-authorized** break
+  (`PlayerRef::destroy_block`, `ServerPlayerGameMode.destroyBlock`), so every target passes the
+  player's own checks (spawn protection, game-master permission) before it is removed — see
+  `## Review fixes (2026-11-18)`. 0.2.0 used `native_machine_destroy_block(pos, Some(&tool), false)`
+  (the actor-free `Level.destroyBlock`) with a throwaway `tempTool` carrying the upgrades'
+  enchantments; that path took no protection check, and the authorized path takes no tool, so the
+  silk/fortune **drop** effect is gone (gap 7) while both upgrades still cost their FE. Drops pop as
+  item entities (no Magnet yet), rolled for the held gadget — which is why the items now declare
+  `minecraft:tool` (gap 8).
 - **The dig time.** Upstream's `getHardness` — the plane's average
   `hardness * 30 / toolSpeed` (8, plus `efficiency²+1`, times Haste, over 3 under
   Mining Fatigue) scaled by the range — is the block's countdown. Slice 1 has no
@@ -546,14 +549,12 @@ ghost, the client beam/particles/sounds, the settings and filter screens, the Mo
 Table, magnet/freezing/light placer/void junk, battery capacity, and the blocks and
 advancements not carried). Added or sharpened by this format:
 
-1. **No 0.2.0 in-game run.** `horizon-launcher` is not installed on this machine, so no
-   game carries this package and `tools/e2e.sh` was not run. The 0.1.0 logs
-   (`ports/_shared/evidence/mininggadgets/e2e*.log`, `hmod-load.log`) are **historical
-   evidence for a `runtime.rs` that did not change**, not evidence for this package. What
-   changed is the *transport* of the same calls: hosts and events instead of a `Game`
-   handle. The next step is `horizon-launcher native-build ports/mininggadgets --instance
-   <i> --trust-native-code`, then `GAME=<that client> tools/e2e.sh` (and `SELFTEST=1` for
-   the fail leg); the assertions were kept byte-compatible on purpose.
+1. **The in-game leg landed with 0.2.1.** `ports/tools/launcher-game.sh run mininggadgets` →
+   `PASS` + `EXIT:0`, a control leg (`EXIT:1`) and a selftest (`EXIT:1`) in
+   `ports/_shared/evidence/mininggadgets-e2e/`; the 0.2.0 package had never been run. The
+   scenario now launches in **survival** (the player-authorized break drops nothing in
+   creative, and the drops are what phase A counts) and charges its phases with the port's
+   own commands. See `## Review fixes (2026-11-18)`.
 2. **An adventure player's shot is refused.** 0.1.0 checked `game.block_action_restricted`,
    which honoured the held stack's `minecraft:can_break` predicate. The pin exposes no read
    of that predicate (`may_use_item_at` is the *placing* check), so the port refuses
@@ -568,14 +569,62 @@ advancements not carried). Added or sharpened by this format:
 5. **The client half is still absent.** The air use and the block click are handled on both
    sides (the client cancels with `Success`, the server does the world work), but no beam,
    particles or sound is drawn, as before.
-6. **The inventory write's client sync is unverified.** `ItemPlace::edit` on a player's hand
-   is the documented path (`enderstorage` writes slots the same way), but whether the held
-   stack's new charge reaches the client on the same tick is exactly what the in-game run
-   would show. 0.1.0 needed a `hand_stack_replaced` call for it.
+6. **An item-place write on a creative hand is a no-op.** The engine treats a creative hand
+   as infinite materials (`forInfiniteMaterials`): `ItemPlace::edit` exchanges the stack with
+   itself and gives it back unchanged, so a charge written that way in creative read back as
+   0. `GadgetEnergy::move_to` writes the gadget's inventory slot instead (the in-game leg
+   proves the charge survives), and the held-gadget charge drains in creative as it should.
+   Other places still use `ItemPlace::edit`.
+7. **The silk/fortune upgrades no longer change the loot.** The laser's break is now the
+   player-authorized `PlayerRef::destroy_block` (the review's requirement), and that path
+   rolls the loot for the **held item** and takes no tool argument, so the 0.1.0 `tempTool`
+   (`minecraft:silk_touch` / `minecraft:fortune` on a throwaway gadget copy) is gone. The
+   upgrades still cost their FE and are listed; their drop effect is what the pin cannot
+   express. Restoring it needs a `player_destroy_block_with(player, pos, tool)` helper (an
+   API request), or a `block_drops` reimplementation of vanilla's loot rules, which this
+   slice does not attempt. Recorded rather than hidden: a silk/fortune gadget now mines the
+   same drops as a plain one.
+8. **The gadget now carries `minecraft:tool`.** The player-authorized break rolls the loot
+   for the held stack, and without a tool component stone dropped nothing (no "correct tool
+   for drops"). The three gadget items declare rules for `#minecraft:mineable/pickaxe`,
+   `/axe` and `/shovel` with `correct_for_drops: true`, `speed: 1.0` (so the gadget is not a
+   fast hand-pick) and `damage_per_block: 0` (its damage value is the charge bar).
 
 `## Upstream defects fixed`: none found in this migration. The 2026-11-11 review repairs
 (spectator/adventure break rules, the pre-block click route, Haste's amplifier) are carried
 forward in the new glue and are the reason traps 3 and 6 exist here.
+
+## Review fixes (2026-11-18)
+
+Review: `var/review/1251-mininggadgets.md` (source review of the 0.2.0 package; work done 2026-11-19).
+
+| Finding (`file:line`) | What a player could do | Fix | Test that pins it |
+|---|---|---|---|
+| `src/gadget.rs:535` — the laser used the **actor-free** `Level.destroyBlock` after a mode-only check, so its extra targets and its air-use ray had no per-target spawn-protection check | shoot at a protected area (a dedicated server's spawn protection) and the plane's outer blocks broke anyway | every target now goes through **`PlayerRef::destroy_block`** — the player's own break, as a vein miner uses it — which enforces the player's checks per target (spawn protection, game-master permission, an unloaded chunk). `may_break` adds the refusals a mod can decide *before* energy is spent: spectator/adventure, a game-master block without `can_use_game_master_blocks`, and a target outside `level.world_border`. A target the break still refuses costs nothing (the charge is returned) | `the_game_master_blocks_are_the_ones_horizon_guards` (the pure list) plus the in-game phase **H**: in survival a shot at a command block leaves it and pays nothing while the ordinary block beside it breaks for 200 FE — on 0.2.0 the actor-free path removed it |
+| `src/gadget.rs:577` — the block-click hook fired the laser **before** Horizon's item cooldown check, so repeated charged shots inside the cooldown the shot sets were free | click twice quickly and mine twice for one cooldown | `fire` checks `player.has_item_cooldown(host, group)` first (`on_cooldown`), so both routes (the block click and the air ray) obey the cooldown before energy or a block moves | in-game phase **G**: obsidian (187-tick cooldown) — the next click inside it broke nothing and paid nothing, and the shot after it fired for 200 FE |
+
+The in-game leg also caught two things 0.2.0 never ran into: the charge never persisted (gap 6,
+fixed in `move_to`), and the authorized break dropped nothing (gap 8, fixed with the tool
+component). Both are recorded above.
+
+Ladder (each step in one slot lease, `BUILD_LOCAL=1`, `CARGO_INCREMENTAL=0`):
+
+| Step | Result |
+|---|---|
+| `cargo test` | **35 passed**, 0 failed |
+| `cargo fmt --check` / `cargo clippy --all-targets -- -D warnings` | exit 0 / exit 0, 0 warnings |
+| `cargo horizon-mod build` ×2 (`rm -f Cargo.lock` first) | `cmp` byte-identical, SHA-256 `5d541f77…907d` |
+| `cargo horizon-mod check mininggadgets.hmod` | exit 0 — `native-mod`, `native-1/0b14f8a…/e59da90…`, for 26.3 |
+| `cargo horizon-mod fits mininggadgets.hmod --build nightly` | exit 0 — `6d765e0  fits` |
+| in-game (`launcher-game.sh run mininggadgets`) | **PASS + `EXIT:0`** — phases A–F as before, plus G (cooldown) and H (game-master block) |
+| control (`GAME=$CONTROL_GAME`) | **FAIL + `EXIT:1`** — `this game does not know mininggadgets:mininggadget` |
+| selftest (`SELFTEST=1`) | **FAIL + `EXIT:1`** — `the buffer is 9800 FE, expected 9700` |
+| `check-e2e-logs.py mininggadgets-e2e --strict` | `logs=3 ok=3 missing-exit=0 bad-exit=0` |
+
+| Item | Before | After |
+|---|---|---|
+| package | `mininggadgets.hmod` 134,354 B (0.2.0) | **`mininggadgets.hmod` 135,765 B `5d541f77e7bcfbb2e895b70a96cf17232f67a4da8d1c78bf8629badbc62a907d` (0.2.1)** |
+
 
 ### Changelog for the resubmission (supersedes #833)
 
@@ -589,8 +638,19 @@ forward in the new glue and are the reason traps 3 and 6 exist here.
 > same package instead of an embedded `.hmod`; `src/runtime.rs` and its 24 tests are
 > unchanged, byte for byte. Package: 163 entries, **134,354 B**, sha256
 > `a1ce0b813ed603ea508d69fbd46f140fc54574aef19608171e2c13f0d72b984d`; `check` and `fits`
-> exit 0; two builds hash identically. No 0.2.0 in-game run: the launcher is not installed
-> here (gap 1).
+> exit 0; two builds hash identically.
+>
+> **0.2.1 — the source review's two findings, fixed and proved in game.** The laser now breaks
+> every target through the **player-authorized** path (`PlayerRef::destroy_block`) with the
+> refusals a mod can check before spending energy (spectator/adventure, game-master blocks,
+> the world border), and the shot's **item cooldown is enforced** on the block-click route
+> before energy or a block moves. `GadgetEnergy::move_to` writes the held gadget's slot (an
+> item-place edit is a no-op on a creative hand), the three gadgets declare `minecraft:tool`
+> so the authorized break drops what a tool would, and the cooldown/game-master phases are
+> in the in-game leg: `PASS` + `EXIT:0`, a control leg and a selftest at `EXIT:1`. Package:
+> **135,765 B**, sha256
+> `5d541f77e7bcfbb2e895b70a96cf17232f67a4da8d1c78bf8629badbc62a907d`. The silk/fortune
+> upgrades lose their drop effect on the authorized path (gap 7, an API limitation).
 
 ### Publication route (campaign ruling 2026-11-18)
 
@@ -603,3 +663,128 @@ this job owns no submission. The port stays **local-only until the maintainer ap
 (rank 0 MIT; approval not yet given for 0.2.0).
 
 Skills: superpowers/using-superpowers,brainstorming,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-port
+
+## Recut 0b14f8a to 7ec3f5b (0.2.2, 2026-12-15)
+
+Recut-only slice at campaign pin Horizon `7ec3f5b46c2cd06bff377e8080bffef3e7edff19` +
+mixins `e59da9094f0c2fdda6c627fe9eff22dec6a906f0`, launcher 0.2.109. The brief file still
+names the retired `11cd443` pin in its Step 0 and SDK-base lines; its Context line and
+AGENTS.md campaign pin supersede those with `7ec3f5b`, and this slice used `7ec3f5b`
+throughout. Evidence: `ports/_shared/evidence/mininggadgets/repin-7ec3f5b/` (gate log
+written before any edit) and `ports/_shared/evidence/mininggadgets-e2e/` recut copies.
+
+### Repin audit FIRST (verdicts per surface)
+
+Script and log: `repin-7ec3f5b/repin_audit.py`, `repin-audit.log` (EXIT:0). All 347
+entries of the frozen 0.2.1 `uses.json` (made_for `0b14f8a...`) match by id and hash
+against the recursively expanded surfaces at all three pins: capability 3, handle 103,
+hook 23, macro 2, method 27, part 5, trait 19, type 165 — present-identical 347,
+hash-diff 0, missing 0 at `0b14f8a`, at `11cd443`, and at `7ec3f5b`. Section census
+across the two hops: hooks 749 to 819 to 854; traits 215 to 231 to 244; handles 1765
+to 1930 to 2031; functions 63 to 68 to 70; types 1647 to 1834 to 1934; macros 4, parts
+6, capabilities 12 unchanged; behaviours 2 to 3 to 3. `package_format` 6 and
+`content_api` "0.2" unchanged at every pin.
+
+Enumerated breaking subset touched: none. Zero uses hits and zero `src/` grep hits for
+`entity_inside`, `living_breathe`, `server_list_ping`, `Block.scaffolding_collision`,
+`Block.attachment_direction`, `GeneralEntityCategory`, `SceneBlock.light`,
+`SpecialModelPart.item_transform`, `PoseOp`, or `Datapack`. Verdict: runtime carry-over,
+no glue adaptation. `src/runtime.rs` (ffdd0f07...726f), `src/gadget.rs`
+(c06d3bb4...cdd7) and `src/lib.rs` (e62e2642...ae410) are byte-identical before and
+after; the `cargo horizon-mod check` and the launcher compile at the new pin are the
+proof for the indirect `type:Block` exposure.
+
+Registry main verified via the GitLab API (project 89912220,
+`mods/mininggadgets.toml` at main, saved as `registry-main-mininggadgets.toml`):
+`kind = "native-mod"`, owners `["AdLf0208"]`, license MIT, single version 0.2.1
+published 2026-11-10 with sha256 5d541f77...907d, byte-identical to the frozen package.
+Bump target 0.2.2 is unused; the next publication is an Update (orchestrator only —
+this slice touched no registry entry and published nothing).
+
+Manifest flip (before to after): `horizon-mod.toml` version 0.2.1 to 0.2.2 and
+`[native] horizon` `0b14f8ac...` to `7ec3f5b46c...` (mixins pin unchanged, already
+`e59da909...`); `Cargo.toml` version 0.2.1 to 0.2.2. Harness-only flips:
+`tools/e2e.sh` PIN_BIN default `horizon-11cd443` to `horizon-7ec3f5b`, and the stale
+`.horizon/sdk` restaged from `ports/_shared/sdk/7ec3f5b/`. No other file changed.
+
+### Package (before/after)
+
+- Before (frozen): 0.2.1, 135765 B, sha256
+  `5d541f77e7bcfbb2e895b70a96cf17232f67a4da8d1c78bf8629badbc62a907d`, 163 entries,
+  at `0b14f8a`.
+- After: 0.2.2, 135767 B, sha256
+  `f6e6239449f891092c33d7752efcae597afce3710073d86913e397fee606e8ab`, 163 entries,
+  at `7ec3f5b`. Built twice forwarded, byte-identical (`cmp` clean, no `Cargo.lock`
+  packed).
+
+### Ladder (forwarded first per step; queue state recorded in gate log)
+
+Queue at decision time: local slots 5/5 running with a deep waiting list, no orphan
+mininggadgets lease, so compile steps forwarded (BUILD_LOCAL unset, bare
+`cargo horizon-mod` from PATH). Forwarded green: unit test **35 passed** 0 failed,
+clippy exit 0 with 0 warnings (`--all-targets --offline -- -D warnings`), fmt
+`cargo fmt -- --check` exit 0, package build x2 byte-identical, `cargo horizon-mod
+check` exit 0 (`native-mod, native-1/7ec3f5b.../e59da909..., for 26.3`, 135767 bytes,
+sha256 f6e62394...e8ab), `fits` full-hash `7ec3f5b  made for` exit 0. One forwarded
+verify attempt with a wrong relative path failed EXIT:2 (cwd form only); the corrected
+forwarded `verify-sdk-package.py mininggadgets` then passed 1/1 EXIT:0 (tests line
+35 passed). No scoped-local compile step was needed or used.
+
+Launcher game build: forwarded twice, EXIT:7 both times (far-side installed Nightly
+is not 7ec3f5b and has no Minecraft 26.3 install; known gap, an orchestrator task).
+One scoped-local released-launcher attempt was terminated while still a waiter
+(held no lease, EXIT:143 in `launcher-build-released.log`) and was not re-issued
+after the orchestrator audit redirected this leg forwarded-first. The exact build
+step having failed forwarded fresh twice in this slice, the scoped-local leg used
+`HORIZON_LAUNCHER_OVERRIDE=ports/_shared/bin/launcher-pinbuilt-7ec3f5b/horizon-launcher`
+(release 0.2.109 bypassed, logged in `launcher-build.log`): game
+`native-7ec3f5b-2156d01acd2f`, `Compiling mininggadgets (1 of 1)`, mods=[mininggadgets
+0.2.2]. Forwarded e2e attempts for both legs failed fresh (PASS leg
+`EXPORT_BUILD_EXIT:7` then EXIT:127 on the first cwd form; SELFTEST leg
+EXPORT_BUILD_EXIT:7, no exported game far-side, EXIT:1) and are kept in
+`e2e-forwarded.log` and `e2e-selftest-forwarded.log` (the latter gained a disclosed
+recap FAIL line after the run so the log checker's verdict rule reads it).
+
+### In-game re-proof on the new bytes (full existing scenario, unchanged)
+
+Default leg `e2e-pass.log` **PASS + EXIT:0**, every parsed leg exact as the harness
+defines: charge line `Mining Gadget: 10000/1000000 FE, per block 200, range 1 of 1,
+upgrades empty`; A stone 202,101,0 to `minecraft:air` with cobblestone 1 and buffer
+9800; B chest stays `minecraft:chest` at 9800; C bedrock stays at 9800; D size_1 plus
+range 3 mines all 9 cells of the aimed face, cobblestone 9, buffer 8200; E at 300 FE
+the centre cell stays stone and the buffer stays 300; F at 0 FE dirt stays dirt;
+G obsidian shot to air at 9800, a second click inside the 187-tick cooldown leaves
+stone at 203,101,-3 and pays nothing, after the cooldown it breaks at 9600; H in
+survival the command block at 204,101,-3 stays at 10000 FE while the ordinary stone
+at 204,101,-4 breaks at 9800. Control leg inside the same run: on the unmodded game
+the parsed mininggadgets item selection is `[]` (log line `items: none`).
+SELFTEST leg `e2e-selftest.log` **FAIL + EXIT:1** at phase A with the exact line
+`the buffer is 9800 FE, expected 9700`. No screenshot leg exists in this harness
+(headless scenario; no visual claim made). Behaviour and coverage rows are unchanged
+from the 0.2.1 record above — this slice re-proved the same scenario on the new
+bytes and changed no behaviour. The gap list above stands unchanged.
+
+### Changelog for 0.2.2
+
+Recut of 0.2.1 at Horizon 7ec3f5b46c2cd06bff377e8080bffef3e7edff19 (mixins
+e59da909 unchanged, api 0.2, game 26.3). All 347 API uses of the frozen package are
+present with identical hashes at the new pin and the enumerated breaking subset is
+not touched, so `src/` carries over byte-identical with no glue adaptation. The full
+in-game scenario (laser plane, per-block FE, cooldown enforcement, game-master
+refusal, unmodded control) was re-run green on the new bytes: PASS EXIT:0, SELFTEST
+EXIT:1. Package: 163 entries, 135767 B, sha256
+f6e6239449f891092c33d7752efcae597afce3710073d86913e397fee606e8ab.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+Battery upgrade capacity (gap line above: "The battery upgrades do not enlarge the
+buffer", deviations item 7 of slice 1). First read the tier capacities from upstream
+`UpgradeBatteryLevels` (FINDINGS.md names the file; only the 1,000,000 base is
+recorded there), then make the installed battery tier enlarge the gadget buffer.
+Fits the `deep` tier item-component shape this port already uses. Concrete assertion:
+install `battery_1` with `ctl chat "/mininggadgets upgrade battery_1"`, then the parsed
+`/mininggadgets info` line shows the tier-1 capacity as the `/MAX FE` denominator
+(not 1000000) and setting energy above 1000000 reads back; the no-battery control
+stays at 1000000; `SELFTEST=1` inverts the expected denominator and must FAIL EXIT:1.

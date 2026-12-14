@@ -3,6 +3,27 @@
   "max_stack_size": 1,
   "components": {
     "minecraft:max_damage": 1000000,
-    "!minecraft:repairable": {}
+    "!minecraft:repairable": {},
+    "minecraft:tool": {
+      "default_mining_speed": 1.0,
+      "damage_per_block": 0,
+      "rules": [
+        {
+          "blocks": "#minecraft:mineable/pickaxe",
+          "correct_for_drops": true,
+          "speed": 1.0
+        },
+        {
+          "blocks": "#minecraft:mineable/axe",
+          "correct_for_drops": true,
+          "speed": 1.0
+        },
+        {
+          "blocks": "#minecraft:mineable/shovel",
+          "correct_for_drops": true,
+          "speed": 1.0
+        }
+      ]
+    }
   }
 }

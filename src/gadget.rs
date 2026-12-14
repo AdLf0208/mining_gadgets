@@ -22,9 +22,9 @@ use mod_api::{
 };
 
 use crate::runtime::{
-    Candidate, MAX_ENERGY, MIN_BEAM_RANGE, Pos, SizeMode, UpgradeEntry, active, affordable,
-    bar_damage, break_ticks, clamp_range, collect, cost_per_block, facing_from_yaw, is_valid,
-    max_range, reserve, tier,
+    Candidate, MAX_ENERGY, MIN_BEAM_RANGE, Pos, SizeMode, UpgradeEntry, affordable, bar_damage,
+    break_ticks, clamp_range, collect, cost_per_block, facing_from_yaw, is_valid, max_range,
+    reserve, tier,
 };
 
 /// The three gadget tiers of the jar, all the same item class upstream.
@@ -42,9 +42,6 @@ pub(crate) const RANGE: &str = "mininggadgets:range";
 pub(crate) const ENERGY: &str = "horizon_energy";
 /// The component every one of those keys lives in.
 pub(crate) const CUSTOM_DATA: &str = "minecraft:custom_data";
-/// The item energy capability's component, as the retired `item_energy_buffer`
-/// hook answered it.
-const ENCHANTMENTS: &str = "minecraft:enchantments";
 /// One upgrade entry's name.
 const NAME: &str = "name";
 /// Whether the player left that upgrade active.
@@ -134,29 +131,6 @@ pub(crate) fn apply_energy(data: &mut Compound, energy: i32) {
             data.insert(ENERGY.into(), Tag::Int(energy));
         }
     }
-}
-
-/// The `minecraft:enchantments` patch the drops are rolled with, as upstream
-/// builds `tempTool` in `RenderBlockTileEntity.removeBlock`: silk touch when the
-/// silk upgrade is active, fortune at its tier, nothing at all otherwise.
-pub(crate) fn tool_enchantments(upgrades: &[UpgradeEntry]) -> Option<Compound> {
-    let mut levels = Compound::new();
-    if active(upgrades, "silk") {
-        levels.insert("minecraft:silk_touch".into(), Tag::Int(1));
-    }
-    let fortune = tier(upgrades, "fortune_1");
-    if fortune > 0 {
-        levels.insert("minecraft:fortune".into(), Tag::Int(fortune));
-    }
-    if levels.is_empty() {
-        return None;
-    }
-    let mut patch = Compound::new();
-    patch.insert(
-        ENCHANTMENTS.into(),
-        Tag::compound([("levels", Tag::Compound(levels))]),
-    );
-    Some(patch)
 }
 
 /// The upgrades `/mininggadgets info` lists: `empty`, or the names in order with
@@ -302,7 +276,31 @@ impl GadgetEnergy {
 
     /// Move the gadget to `target` FE and answer how much that moved (negative
     /// when it drained), or 0 when the write was refused.
+    ///
+    /// A held gadget is written through its inventory slot. `ItemPlace::edit` exchanges the stack
+    /// with itself, and the engine makes that a no-op for a player's hand: a creative hand "gives
+    /// without losing any" (infinite materials), and in survival the exchange's own transaction left
+    /// the charge where it was — a `/mininggadgets energy` command answered 10000 and the next
+    /// `/mininggadgets info` read 0. The slot write is the one the in-game leg keeps.
     fn move_to(&self, host: &mut dyn ServerHost, tx: &Transaction, target: i32) -> i32 {
+        if let ItemPlace::PlayerHand { player, hand } = self.place {
+            let Some(owner) = host.player(player) else {
+                return 0;
+            };
+            let Some(mut stack) = self.place.stack(host) else {
+                return 0;
+            };
+            let moved = moved_toward(&mut stack, target);
+            if moved == 0 {
+                return 0;
+            }
+            let slot = match hand {
+                Hand::Main => u32::try_from(owner.selected_slot(&*host).unwrap_or(0)).unwrap_or(0),
+                _ => 40,
+            };
+            let _ = owner.set_inventory_slot(host, slot, Some(stack));
+            return moved;
+        }
         let mut moved = 0;
         let went = self.place.edit(host, tx, |stack| {
             moved = moved_toward(stack, target);
@@ -379,6 +377,29 @@ fn refund(host: &mut dyn ServerHost, place: &ItemPlace, cost: i32) {
     }
 }
 
+/// Whether the gadget's item cooldown is running for `player`: Horizon's own check, the one the
+/// engine makes before an item's use. The block-click route runs before it, so this is where the
+/// shot's cooldown is enforced.
+fn on_cooldown(host: &mut dyn ServerHost, player: PlayerRef, place: &ItemPlace) -> bool {
+    let Some(stack) = place.stack(host) else {
+        return false;
+    };
+    let group = host.item_cooldown_group(&stack);
+    player.has_item_cooldown(&*host, &group).unwrap_or(false)
+}
+
+/// Puts the gadget's bar back to its charge. The player-authorized break wears the held tool by one a
+/// block, and this stack's damage *is* the charge display (`MAX_ENERGY - energy`), so the wear would
+/// show as a drained battery.
+fn refresh_bar(host: &mut dyn ServerHost, place: &ItemPlace) {
+    let _ = host.transaction(|host, tx| {
+        Ok::<bool, Infallible>(place.edit(host, tx, |stack| {
+            let energy = energy_of(&custom_data_of(stack));
+            stack.set_damage(bar_damage(energy));
+        }))
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Who may break what
 // ---------------------------------------------------------------------------
@@ -390,10 +411,50 @@ fn refund(host: &mut dyn ServerHost, place: &ItemPlace, cost: i32) {
 /// The pin exposes no read of an adventure stack's `minecraft:can_break`
 /// predicate, so an adventure player's shot is refused rather than guessed —
 /// stricter than upstream, and recorded as a gap in `notes.md`.
-fn may_break(host: &dyn Host, player: PlayerRef, _pos: Pos) -> bool {
-    !matches!(
-        player.game_mode(host),
+///
+/// These are the refusals a mod can decide **before** energy is spent. The pin has no query for a
+/// dedicated server's spawn protection, so the break itself runs through `PlayerRef::destroy_block`
+/// (the player-authorized path a vein miner uses), which enforces it per target; a target it refuses
+/// costs nothing because the charge is returned.
+fn may_break(host: &mut dyn ServerHost, player: PlayerRef, level: LevelRef, pos: Pos) -> bool {
+    if matches!(
+        player.game_mode(&*host),
         Some(GameMode::Spectator | GameMode::Adventure)
+    ) {
+        return false;
+    }
+    // `Player.canUseGameMasterBlocks`: a survival player may not remove a command, structure or
+    // jigsaw block, and the actor-free destroy path had no such check.
+    let game_master = level
+        .block(&*host, pos)
+        .is_some_and(|block| is_game_master_block(&block.id(&*host)));
+    if game_master && !player.can_use_game_master_blocks(&*host).unwrap_or(false) {
+        return false;
+    }
+    // `WorldBorder.isWithinBounds`: a block outside the border is not a target (`Level.destroyBlock`
+    // does not check it either, and a shot may reach past it).
+    if let Some([min_x, min_z, max_x, max_z]) = level.world_border(&*host) {
+        let x = f64::from(pos[0]) + 0.5;
+        let z = f64::from(pos[2]) + 0.5;
+        if x <= min_x || x >= max_x || z <= min_z || z >= max_z {
+            return false;
+        }
+    }
+    true
+}
+
+/// The blocks whose break needs game-master permission: Horizon's own list (the command blocks by
+/// `Mode::of_block`, plus the structure, jigsaw and test blocks).
+fn is_game_master_block(id: &str) -> bool {
+    matches!(
+        id,
+        "minecraft:command_block"
+            | "minecraft:chain_command_block"
+            | "minecraft:repeating_command_block"
+            | "minecraft:structure_block"
+            | "minecraft:jigsaw"
+            | "minecraft:test_block"
+            | "minecraft:test_instance_block"
     )
 }
 
@@ -486,6 +547,12 @@ fn fire(host: &mut dyn ServerHost, player: PlayerRef, hand: Hand, start: Pos, fa
     if !is_gadget(&stack.item().id(&*host)) {
         return;
     }
+    // Horizon's own item cooldown: the shot sets it for the dig time, and this route ran before the
+    // engine's check, so a second click inside it fired again for free. Checked here, before any
+    // energy or block moves, so both routes (the block click and the air ray) obey it.
+    if on_cooldown(host, player, &place) {
+        return;
+    }
     let data = custom_data_of(&stack);
     let upgrades = read_upgrades(&data);
     let range = clamp_range(read_range(&data).min(max_range(&upgrades)));
@@ -513,36 +580,33 @@ fn fire(host: &mut dyn ServerHost, player: PlayerRef, hand: Hand, start: Pos, fa
     }
     let cost = cost_per_block(&upgrades);
     let paid = affordable(energy, cost, targets.len());
-    // The drops are rolled with a gadget stack carrying the upgrades' own
-    // enchantments, as upstream builds `tempTool` in `RenderBlockTileEntity`.
-    let tool = {
-        let mut tool = stack.clone();
-        if let Some(patch) = tool_enchantments(&upgrades) {
-            let _ = tool.apply_components(&patch);
-        }
-        tool
-    };
     let mut broken = 0;
     let mut hardness = Vec::with_capacity(paid);
     for (pos, of_block) in targets.iter().take(paid) {
-        if !may_break(&*host, player, *pos) {
+        if !may_break(host, player, level, *pos) {
             continue;
         }
         if !spend(host, &place, cost) {
             break;
         }
-        let dropped = matches!(
-            level.destroy_block(host, *pos, true, Some(&tool), false),
-            Ok(Some(_))
-        );
-        if !dropped {
-            // The world refused the break (an unloaded chunk, a parked level):
-            // nothing happened, so nothing is paid.
+        // The player's own break (`ServerPlayerGameMode.destroyBlock`), as FTB Ultimine breaks a
+        // vein: a spectator, an adventure tool, a game-master block without the permission and a
+        // dedicated server's spawn protection all leave the block, per target, and the drop is the
+        // player's own. The actor-free `Level.destroyBlock` checked none of that.
+        let broke = player.destroy_block(host, *pos, false);
+        if !broke {
+            // A refused target (spawn protection, an unloaded chunk, a parked level) costs
+            // nothing: the charge is returned.
             refund(host, &place, cost);
             continue;
         }
         hardness.push(*of_block);
         broken += 1;
+    }
+    if broken > 0 {
+        // The authorized break wears the held tool by one a block; the bar is the charge display, so
+        // put it back to what the buffer says.
+        refresh_bar(host, &place);
     }
     if broken == 0 {
         return;
@@ -766,16 +830,6 @@ mod tests {
         data.get(&key.into())
     }
 
-    /// A nested key: `path[0]` in `data`, then each key of the `Tag` before it.
-    fn nested<'a>(data: &'a Compound, path: &[&str]) -> Option<&'a Tag> {
-        let (first, rest) = path.split_first()?;
-        let mut tag = at(data, first)?;
-        for key in rest {
-            tag = tag.get(key)?;
-        }
-        Some(tag)
-    }
-
     fn energy_data() -> Compound {
         // A gadget that already carries its 0.1.0 keys.
         let mut data = Compound::new();
@@ -894,36 +948,26 @@ mod tests {
     }
 
     #[test]
-    fn the_tool_carries_silk_touch_and_fortune_as_26_3_enchantments() {
-        assert_eq!(
-            tool_enchantments(&upgrades(&["size_1"])),
-            None,
-            "no enchantment upgrade, no patch"
-        );
-        let silk = tool_enchantments(&upgrades(&["silk"])).expect("silk patches the tool");
-        assert_eq!(
-            nested(
-                &silk,
-                &["minecraft:enchantments", "levels", "minecraft:silk_touch"]
-            ),
-            Some(&Tag::Int(1)),
-            "26.3 keeps enchantments as `{{levels: {{id: level}}}}`"
-        );
-        let fortune =
-            tool_enchantments(&upgrades(&["silk", "fortune_3"])).expect("fortune patches too");
-        let levels =
-            nested(&fortune, &["minecraft:enchantments", "levels"]).expect("the levels compound");
-        assert_eq!(levels.get("minecraft:silk_touch"), Some(&Tag::Int(1)));
-        assert_eq!(levels.get("minecraft:fortune"), Some(&Tag::Int(3)));
-        let off = vec![UpgradeEntry {
-            name: "fortune_3".to_owned(),
-            active: false,
-        }];
-        assert_eq!(
-            tool_enchantments(&off),
-            None,
-            "an inactive upgrade enchants nothing"
-        );
+    fn the_game_master_blocks_are_the_ones_horizon_guards() {
+        // The list Horizon's own `is_game_master_block` uses: breaking one needs the permission a
+        // survival player does not have, and the actor-free destroy path never asked.
+        for id in [
+            "minecraft:command_block",
+            "minecraft:chain_command_block",
+            "minecraft:repeating_command_block",
+            "minecraft:structure_block",
+            "minecraft:jigsaw",
+            "minecraft:test_block",
+            "minecraft:test_instance_block",
+        ] {
+            assert!(
+                is_game_master_block(id),
+                "{id} needs game-master permission"
+            );
+        }
+        for id in ["minecraft:stone", "minecraft:obsidian", "minecraft:barrel"] {
+            assert!(!is_game_master_block(id), "{id} is an ordinary block");
+        }
     }
 
     #[test]
@@ -977,7 +1021,7 @@ mod tests {
             2,
             "the tier the summary prints is the runtime's"
         );
-        assert!(active(&upgrades(&["silk"]), "silk"));
+        assert!(crate::runtime::active(&upgrades(&["silk"]), "silk"));
     }
 
     #[test]
