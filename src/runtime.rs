@@ -214,6 +214,40 @@ pub fn freeze_outcome(fluid: &str, is_source: bool, waterlogged: bool) -> Freeze
     }
 }
 
+/// FE one placed light block costs (`Config.UPGRADECOST_LIGHT`, default
+/// `upgradeLight` 100; charged per placement, never per block).
+pub const LIGHT_COST: i32 = 100;
+
+/// Whether broken blocks also place light (`containsActiveUpgrade(stack,
+/// LIGHT_PLACER)`), as the mining tick places after its loop.
+pub fn light_placer_active(upgrades: &[UpgradeEntry]) -> bool {
+    active(upgrades, "light_placer")
+}
+
+/// The light placement cell for an aimed block: the cell past the hit face,
+/// shifted `range / 2` cells right (counter-clockwise around up from the
+/// face; clockwise from the player's facing on a vertical face, upstream's
+/// `relative(side).relative(right, range/2)`).
+pub fn light_cell(start: Pos, face: Pos, range: i32, player_facing: Pos) -> Pos {
+    let right = if face[1] != 0 {
+        [-player_facing[2], 0, player_facing[0]]
+    } else {
+        [face[2], 0, -face[0]]
+    };
+    let amt = (range / 2).max(0);
+    [
+        start[0] + face[0] + right[0] * amt,
+        start[1] + face[1],
+        start[2] + face[2] + right[2] * amt,
+    ]
+}
+
+/// Whether a light block places here: the cell is air, its brightest layer
+/// is dim (`<= 7`), and the buffer holds strictly more than the cost.
+pub fn light_places(brightness: i32, cell_air: bool, energy: i32) -> bool {
+    cell_air && brightness <= 7 && energy > LIGHT_COST
+}
+
 /// The route for one break: void is the outer gate (a disallowed break
 /// drops nothing, magnet included), magnet routes inside it.
 pub fn drop_route(void_active: bool, magnet_active: bool, allowed: bool) -> DropRoute {
@@ -909,6 +943,67 @@ mod tests {
         // The per-block price is unchanged: freezing charges per operation.
         assert_eq!(cost_per_block(&upgrades(&["freezing"])), BASE_COST);
         assert_eq!(cost_per_block(&upgrades(&["freezing", "magnet"])), 225);
+    }
+
+    #[test]
+    fn light_placer_is_active_only_when_installed_and_left_on() {
+        assert!(!light_placer_active(&[]));
+        assert!(light_placer_active(&upgrades(&["light_placer"])));
+        let off = vec![UpgradeEntry {
+            name: "light_placer".to_owned(),
+            active: false,
+        }];
+        assert!(!light_placer_active(&off));
+    }
+
+    #[test]
+    fn the_light_cell_sits_past_the_face_shifted_right_by_half_range() {
+        // West face, range 1: the air cell in front of the aimed block.
+        assert_eq!(
+            light_cell([202, 101, 0], [-1, 0, 0], 1, [1, 0, 0]),
+            [201, 101, 0]
+        );
+        // West face, range 3: one step counter-clockwise (south) too.
+        assert_eq!(
+            light_cell([202, 101, 0], [-1, 0, 0], 3, [1, 0, 0]),
+            [201, 101, 1]
+        );
+        // Top face, range 3, facing north: clockwise from facing is east.
+        assert_eq!(
+            light_cell([202, 101, 0], [0, 1, 0], 3, [0, 0, -1]),
+            [203, 102, 0]
+        );
+        // Bottom face, range 5, facing east: clockwise is south, two steps.
+        assert_eq!(
+            light_cell([202, 101, 0], [0, -1, 0], 5, [1, 0, 0]),
+            [202, 100, 2]
+        );
+        // South face, range 7: counter-clockwise is east, three steps.
+        assert_eq!(
+            light_cell([202, 101, 0], [0, 0, 1], 7, [0, 0, 1]),
+            [205, 101, 1]
+        );
+    }
+
+    #[test]
+    fn light_places_only_in_dim_air_with_more_than_the_cost() {
+        assert!(light_places(7, true, LIGHT_COST + 1));
+        assert!(light_places(0, true, LIGHT_COST + 1));
+        assert!(!light_places(8, true, LIGHT_COST + 1), "brighter than 7");
+        assert!(!light_places(0, false, LIGHT_COST + 1), "cell occupied");
+        assert!(
+            !light_places(0, true, LIGHT_COST),
+            "energy must exceed the cost"
+        );
+        assert!(!light_places(0, true, 0));
+    }
+
+    #[test]
+    fn light_placer_costs_per_placement_not_per_block() {
+        assert_eq!(LIGHT_COST, 100);
+        // The per-block price is unchanged: light charges per placement.
+        assert_eq!(cost_per_block(&upgrades(&["light_placer"])), BASE_COST);
+        assert_eq!(cost_per_block(&upgrades(&["light_placer", "magnet"])), 225);
     }
 
     #[test]

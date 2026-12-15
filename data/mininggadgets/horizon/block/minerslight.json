@@ -1,0 +1,11 @@
+{
+  "template": "minecraft:light",
+  "properties": {
+    "hardness": 0.0,
+    "explosion_resistance": 0.0
+  },
+  "default_state": {
+    "level": "14"
+  },
+  "item": true
+}

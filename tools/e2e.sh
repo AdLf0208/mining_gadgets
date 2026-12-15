@@ -21,6 +21,11 @@
 # teleported first so the chunks the fills touch are loaded.
 #
 # Default run:
+#  M  light placer: in a dark pocket, the inactive shot leaves the air cell
+#     in front of the aimed stone air (200 FE); with light_placer installed
+#     the same shot breaks the stone and places mininggadgets:minerslight
+#     there (100 FE more), and a second shot over the occupied cell charges
+#     no light fee. SELFTEST=1 inverts the minerslight expectation.
 #  L  freezing: without the upgrade a stone break leaves its water/lava
 #     neighbours untouched (200 FE); with freezing installed the same break
 #     converts still water to packed ice and still lava to obsidian (100 FE
@@ -59,8 +64,8 @@
 #     breaks and the buffer is untouched;
 #  F  a flat buffer does nothing at all.
 #
-# SELFTEST=1 flips L's packed-ice assertion (K's, J's, I's and A's are
-# unreachable after it): it must FAIL naming the observed block.
+# SELFTEST=1 flips M's minerslight assertion (L's, K's, J's, I's and A's
+# are unreachable after it): it must FAIL naming the observed block.
 set -Eeuo pipefail
 export LC_ALL=C
 [ -z "${MG_DEBUG:-}" ] || set -x
@@ -258,6 +263,70 @@ ctl select mininggadgets:mininggadget >/dev/null
 ctl wait 4 >/dev/null
 ctl inventory | jq -e '[.hotbar[] | select(.item == "mininggadgets:mininggadget")] | length >= 1' >/dev/null \
     || fail "the gadget item did not register: $(ctl inventory | jq -c '{hotbar,main}')"
+say "mininggadgets energy 10000"
+ctl wait 12 >/dev/null
+expect_energy 10000
+clear_cobble
+
+echo "== M: light placer places minerslight in dim air (100 FE) =="
+# A sealed pocket (brightness 0) inside the arena floor: the light cell is
+# the air cell west of the aimed stone, the player stands west of that.
+ctl command "execute in minecraft:the_end run fill 199 89 -1 203 89 1 minecraft:stone" >/dev/null
+ctl command "execute in minecraft:the_end run fill 199 92 -1 203 92 1 minecraft:stone" >/dev/null
+ctl command "execute in minecraft:the_end run fill 199 90 -1 199 91 1 minecraft:stone" >/dev/null
+ctl command "execute in minecraft:the_end run fill 203 90 -1 203 91 1 minecraft:stone" >/dev/null
+ctl command "execute in minecraft:the_end run fill 200 90 -1 202 91 -1 minecraft:stone" >/dev/null
+ctl command "execute in minecraft:the_end run fill 200 90 1 202 91 1 minecraft:stone" >/dev/null
+ctl command "execute in minecraft:the_end run fill 200 90 0 202 91 0 minecraft:air" >/dev/null
+ctl command "execute in minecraft:the_end run tp @s 200.5 90 0.5" >/dev/null
+ctl wait 10 >/dev/null
+ctl command "execute in minecraft:the_end run setblock 202 90 0 minecraft:stone" >/dev/null
+ctl wait 4 >/dev/null
+fire_at_fast 202 90 0
+[ "$(block_name 202 90 0)" = "minecraft:air" ] || fail "the inactive light shot broke nothing"
+m_cell=$(block_name 201 90 0)
+[ "$m_cell" = "minecraft:air" ] || fail "inactive: the light cell is '$m_cell', expected minecraft:air"
+echo "  inactive: light cell $m_cell (dark pocket, no placement)"
+expect_energy 9800
+light_reply=$(reply_of "mininggadgets upgrade light_placer" 'Mining Gadget upgrades:')
+echo "  upgrade reply: $light_reply"
+[ "$light_reply" = "Mining Gadget upgrades: light_placer, per block 200, range 1 of 1." ] \
+    || fail "the light_placer reply is '$light_reply'"
+say "mininggadgets energy 10000"
+ctl wait 12 >/dev/null
+clear_cobble
+ctl command "execute in minecraft:the_end run setblock 202 90 0 minecraft:stone" >/dev/null
+ctl wait 4 >/dev/null
+fire_at_fast 202 90 0
+[ "$(block_name 202 90 0)" = "minecraft:air" ] || fail "the light shot broke nothing"
+m_cell=$(block_name 201 90 0)
+if [ "$SELFTEST" = 1 ]; then
+    echo "(selftest: asserting the light cell stayed air)"
+    m_expect="minecraft:air"
+else
+    m_expect="mininggadgets:minerslight"
+fi
+[ "$m_cell" = "$m_expect" ] || fail "light placer: the light cell is '$m_cell', expected $m_expect"
+echo "  light placed: cell $m_cell"
+expect_energy 9700
+echo "  buffer 9700: 200 break + 100 light"
+# Occupied cell: a second shot breaks the stone but places/charges no light.
+say "mininggadgets energy 10000"
+ctl wait 12 >/dev/null
+clear_cobble
+ctl command "execute in minecraft:the_end run setblock 202 90 0 minecraft:stone" >/dev/null
+ctl wait 4 >/dev/null
+fire_at_fast 202 90 0
+m_cell=$(block_name 201 90 0)
+[ "$m_cell" = "mininggadgets:minerslight" ] || fail "occupied: the light cell is '$m_cell', expected mininggadgets:minerslight"
+echo "  occupied cell kept: $m_cell"
+expect_energy 9800
+echo "  buffer 9800: break only, no second light charge"
+ctl command "execute in minecraft:the_end run setblock 201 90 0 minecraft:air" >/dev/null
+ctl command "execute in minecraft:the_end run tp @s 200.5 101 0.5" >/dev/null
+ctl wait 10 >/dev/null
+say "mininggadgets upgrade clear"
+ctl wait 12 >/dev/null
 say "mininggadgets energy 10000"
 ctl wait 12 >/dev/null
 expect_energy 10000

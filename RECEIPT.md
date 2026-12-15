@@ -1,11 +1,11 @@
-# Package receipt — mininggadgets 0.2.6
+# Package receipt — mininggadgets 0.2.7
 
 | field | value |
 |---|---|
-| version | `0.2.6` |
+| version | `0.2.7` |
 | file | `mininggadgets.hmod` |
-| bytes | 145,592 |
-| sha256 | `d1d2c62e6e6b5a264f0072aa4116975a9245b96e8213b3fdae5f5befa4cb96a6` |
+| bytes | 148,039 |
+| sha256 | `ad26f3c3a42d6d9247eb0fda53fbc329bc2cc27446895ded8f45aea402cad13f` |
 | source | this tag — the tree here is the source that produced the archive |
 | game | 26.3 |
 | horizon | `7ec3f5b46c2cd06bff377e8080bffef3e7edff19` |

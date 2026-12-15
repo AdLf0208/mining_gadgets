@@ -186,6 +186,30 @@ def main() -> None:
                 "components": {
                     "minecraft:max_damage": MAX_ENERGY,
                     "!minecraft:repairable": {},
+                    # The 0.2.1 review fix (gap 8): the player-authorized break
+                    # rolls loot for the held stack, so the gadget needs tool
+                    # rules to drop what a pickaxe/axe/shovel would.
+                    "minecraft:tool": {
+                        "default_mining_speed": 1.0,
+                        "damage_per_block": 0,
+                        "rules": [
+                            {
+                                "blocks": "#minecraft:mineable/pickaxe",
+                                "correct_for_drops": True,
+                                "speed": 1.0,
+                            },
+                            {
+                                "blocks": "#minecraft:mineable/axe",
+                                "correct_for_drops": True,
+                                "speed": 1.0,
+                            },
+                            {
+                                "blocks": "#minecraft:mineable/shovel",
+                                "correct_for_drops": True,
+                                "speed": 1.0,
+                            },
+                        ],
+                    },
                 },
             },
         )
@@ -206,13 +230,45 @@ def main() -> None:
         {
             "title": "itemGroup.mininggadgets",
             "icon": f"{MOD}:mininggadget",
-            "items": [*[f"{MOD}:{name}" for name in GADGETS], *[f"{MOD}:{name}" for name in UPGRADES]],
+            "items": [
+                *[f"{MOD}:{name}" for name in GADGETS],
+                *[f"{MOD}:{name}" for name in UPGRADES],
+                f"{MOD}:minerslight",
+            ],
         },
     )
 
     # 6. The convention tags the recipes name.
     for tag, values in CONVENTION_TAGS.items():
         write_json(CONTENT / f"data/c/tags/item/{tag}.json", {"values": values})
+
+    # 7. The minerslight block (0.2.5): the Light Placer upgrade places it.
+    #    Declared from vanilla's invisible light block at level 14 (upstream
+    #    `MinersLight` lightLevel 14, render shape invisible), hardness 0.
+    write_json(
+        CONTENT / f"data/{MOD}/horizon/block/minerslight.json",
+        {
+            "template": "minecraft:light",
+            "properties": {
+                "hardness": 0.0,
+                "explosion_resistance": 0.0,
+            },
+            "default_state": {"level": "14"},
+            "item": True,
+        },
+    )
+    write_json(
+        CONTENT / f"assets/{MOD}/blockstates/minerslight.json",
+        {"variants": {"": {"model": "minecraft:block/light_14"}}},
+    )
+    write_json(
+        CONTENT / f"assets/{MOD}/items/minerslight.json",
+        {"model": {"type": "minecraft:model", "model": f"{MOD}:item/minerslight"}},
+    )
+    write_json(
+        CONTENT / f"assets/{MOD}/models/item/minerslight.json",
+        {"parent": "minecraft:block/light_14"},
+    )
 
     carried = sum(
         1 for folder in ("assets", "data") for path in (ROOT / folder).rglob("*") if path.is_file()

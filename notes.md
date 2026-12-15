@@ -302,8 +302,9 @@ parameters) and the `SizeMode` variants slice 1 never constructs.
    superseded in 0.2.4** — see the magnet section below (drops route to the
    firing player's inventory); **void junk landed in 0.2.5** once the filter
    surface below unblocked it (void is the outer gate over magnet routing);
-   **freezing landed in 0.2.6** (see the freezing section below); light
-   placer remains unported here.
+   **freezing landed in 0.2.6** (see the freezing section below); **light
+   placer landed in 0.2.7** (see the light placer section below). Item 5 is
+   now fully landed.
 6. **No energy interop beyond the buffer**: the gadget answers
    `Capabilities.Energy.ITEM` and keeps its charge in `custom_data`, so a
    charging block from another port can fill it, but this slice ships no charger
@@ -318,6 +319,9 @@ parameters) and the `SizeMode` variants slice 1 never constructs.
    refuses to break block entities, so nothing is lost but the click.
 9. **The blocks and the advancement/loot data** (`modificationtable`,
    `minerslight`, `renderblock`, recipe advancements) are not carried.
+   **Minerslight superseded in 0.2.7**: the block is now declared from
+   vanilla's light template at level 14 (see the light placer section);
+   `modificationtable` and `renderblock` remain not carried.
 
 ## Provenance (upstream analysis)
 
@@ -1382,3 +1386,129 @@ inverts the cell expectation and must FAIL EXIT:1 naming the observed
 block. The minerslight block itself is content item 9 of the deviations
 list (blocks not carried), so the gate must also state whether its
 registration lands in the same slice or blocks it.
+
+## Light Placer upgrade effect (0.2.7, 2026-12-15)
+
+Deviations item 5 is fully landed and item 9's minerslight part is closed:
+with light_placer installed, a shot into dim air places the registered
+`mininggadgets:minerslight` block at 100 FE. Evidence:
+`ports/_shared/evidence/mininggadgets/lightplacer/` (gate log first).
+Upstream was re-read at tag v1.18.8 `37b5fcc8f8615e216944f6ebdd6ba3ff4bfe4481`
+(clone deleted after the gate log); minerslight registration was judged
+same-surface at the gate and lands in this slice.
+
+### Gate cites and cost derivation
+
+Identity: `Upgrade.LIGHT_PLACER("light_placer", Registration.LIGHT_PLACER,
+() -> 0)` at `Upgrade.java:33` ("applied at operation based on config");
+item `upgrade_light_placer` at `Registration.java:84`. Cost re-derived:
+`UPGRADECOST_LIGHT` default **100** (`Config.java:96-97`, "Cost per Light
+Block placed"), charged per placement, never per block (the port already
+priced light_placer at 0 per-block). Placement trigger
+(`MiningGadget.java:504-521`, after the mining loop each use tick): cell =
+aimed block + hit-face direction, shifted right by miningRange/2
+(clockwise from player facing on a vertical face, counter-clockwise from
+the side otherwise); places only when max local raw brightness there is
+`<= 7`, the cell is air, and stored energy is **strictly greater** than
+the cost; then drains the cost. MinersLight block
+(`common/blocks/MinersLight.java:19-21,25-45`): no collision, strength 0,
+lightLevel 14, replaceable, invisible render shape, registered
+`minerslight` (`Registration.java:55`) with its BlockItem (`:71`);
+`MiningCollect.isValid` excludes it as a laser target (line 98).
+
+### What landed (0.2.7)
+
+- Content: `mininggadgets:minerslight` declared from vanilla's
+  `minecraft:light` template (invisible, empty collision — matching the
+  upstream INVISIBLE render and no-collision shape) at `level=14` default
+  state, hardness/resistance 0, with its block item; blockstate and item
+  models point at vanilla's empty `light_14` model. The assemble script
+  writes these files (section 7) and now also carries the 0.2.1
+  `minecraft:tool` component on gadget declarations, so a rerun
+  reproduces the whole tree (verified byte-identical outside the new
+  minerslight files and the creative-tab entry). Lang was already carried
+  from the jar.
+- Pure rules: `runtime::light_cell` (face + right-shift geometry),
+  `light_places` (air + brightness ≤ 7 + energy > cost), `LIGHT_COST`,
+  `light_placer_active`.
+- `fire()`: after the target loop (and on the targets-empty path, as
+  upstream places light even when nothing breaks that tick) the light
+  cell is read fresh (both brightness layers, air test by block id),
+  charged with `spend` before the `set_block` write. One placement per
+  shot (slice-1 pulse model; upstream is per-tick — the occupied-cell
+  condition stops repeats either way). `candidate()` now reads a
+  minerslight as air so the laser never targets its own light, mirroring
+  `MiningCollect:98`.
+
+### TDD and ladder
+
+Red first, forwarded (`test-red.log`): 54 passed, 3 failed (light-placer
+active, cell geometry, placement conditions under stubs; the 53 baseline
+intact). Green: **57 passed** (one `String`/`&str` mismatch in the first
+glue draft fixed). Clippy exit 0 forwarded; fmt `--check` exit 0
+forwarded. Package build x2 forwarded byte-identical; `cargo horizon-mod
+check` exit 0 (167 entries, minerslight declaration included); `fits`
+`7ec3f5b made for` exit 0; `verify-sdk-package.py` 1/1 forwarded and fresh
+local (tests line 57). Queue at decisions: local slots saturated (5/5,
+10-17 waiting), so every compile step forwarded first. Launcher binary
+per leg (released 0.2.110 primary, per repin): game build — forwarded
+released EXIT:7 fresh (far-side Nightly gap), scoped-local released
+attempt 1 EXIT:10 on the shared-instance race (concurrent
+disenchanting_table tag took the scan; mininggadgets compiled), retry
+EXIT:0 exporting `native-7ec3f5b-e2c3030b7d5b`, **no pin-built override
+used anywhere**. E2E legs: forwarded attempts EXIT:1 at the far-side
+export build (kept); local legs on the released export.
+
+### In-game proof (new bytes, phases M then L, K, J, I, A-H in one run)
+
+Default leg `e2e-pass.log` **PASS + EXIT:0** in a sealed dark pocket
+(brightness 0): inactive shot leaves the light cell `minecraft:air` at
+buffer 9800 (200 exact); install reply exact `Mining Gadget upgrades:
+light_placer, per block 200, range 1 of 1.`; active shot reads the cell
+`mininggadgets:minerslight` at buffer **9700** (200 break + 100 light
+exact); a second shot over the occupied cell breaks the stone only
+(buffer 9800, no second light charge, cell kept). Freezing L,
+filters/void K, magnet J, battery I, phases A-H and the unmodded control
+(`items: none`) all stay green in the same run. The aimed stone breaks
+normally in every light leg (placement is past its face, not instead of
+the break). SELFTEST leg **FAIL + EXIT:1** at phase M: `light placer: the
+light cell is 'mininggadgets:minerslight', expected minecraft:air`,
+naming the observed block. Coverage: placement geometry and conditions
+`tested` (unit tables for every face/range plus the in-game pocket legs);
+brightness >7 and energy == cost refusals unit-tested; upstream's
+per-tick cadence and light particles remain the client-half/pulse-model
+deviations above.
+
+### Changelog for 0.2.7
+
+Light Placer now places light. With the upgrade installed, a shot whose
+light cell — just past the aimed face, shifted right by half the mining
+range — is air and dim (brightest layer at most 7) lays down the new
+`mininggadgets:minerslight` block (light level 14, no collision) for
+100 FE, charged before the block is written and only when the buffer
+holds strictly more than that. The laser never mines its own light, and
+an occupied cell is never charged twice. Proved in game in a dark pocket:
+air cell untouched without the upgrade, minerslight placed at the exact
+300 FE total with it, no second charge over the occupied cell, SELFTEST
+failing on the observed block, and every earlier phase unchanged.
+Package: 167 entries, 148039 B, sha256
+ad26f3c3a42d6d9247eb0fda53fbc329bc2cc27446895ded8f45aea402cad13f.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+Modification Table (gap line: deviations item 4, "No Modification Table";
+the last item-3/4 remainder alongside the settings/filter screens). Gate
+first what a minimal faithful table needs at pin 7ec3f5b (block entity +
+menu/screen registration and the insert/extract semantics of upstream
+`ModificationTableCommands.insertButton/extractButton`, already cited in
+the battery gate) against the port's harness-command precedent (upgrade
+commands write the same component the table would). Concrete assertion if
+expressible: placing `mininggadgets:modificationtable` and inserting an
+upgrade card through its menu (or the stated fallback) writes the same
+`mininggadgets:upgrades` list the `/mininggadgets upgrade` command writes,
+read back parsed from `/mininggadgets info`; extracting returns the card
+to the player's inventory; `SELFTEST=1` inverts the inventory expectation
+and must FAIL EXIT:1. State explicitly whether the full menu/screen is in
+scope or the command-backed component is the landed subset.

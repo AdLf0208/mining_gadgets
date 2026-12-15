@@ -22,9 +22,10 @@ use mod_api::{
 };
 
 use crate::runtime::{
-    Candidate, FREEZE_COST, FreezeOutcome, MIN_BEAM_RANGE, Pos, SizeMode, UpgradeEntry, affordable,
-    bar_damage_for, break_ticks, capacity, clamp_range, collect, cost_per_block, facing_from_yaw,
-    freeze_outcome, freezing_active, is_valid, max_range, reserve, tier,
+    Candidate, FREEZE_COST, FreezeOutcome, LIGHT_COST, MIN_BEAM_RANGE, Pos, SizeMode, UpgradeEntry,
+    affordable, bar_damage_for, break_ticks, capacity, clamp_range, collect, cost_per_block,
+    facing_from_yaw, freeze_outcome, freezing_active, is_valid, light_cell, light_placer_active,
+    light_places, max_range, reserve, tier,
 };
 
 /// The three gadget tiers of the jar, all the same item class upstream.
@@ -515,6 +516,47 @@ fn apply_freeze(
     }
 }
 
+/// `MiningGadget`'s light placement after the mining loop: in dim air
+/// past the aimed face (shifted right by half the mining range), the
+/// minerslight block goes in when the buffer holds strictly more than its
+/// price, charged before the write as upstream drains first.
+fn attempt_light_place(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    place: &ItemPlace,
+    start: Pos,
+    face: Pos,
+    range: i32,
+    facing: Pos,
+) {
+    let cell = light_cell(start, face, range, facing);
+    let Some(block_light) = level.brightness(&*host, mod_api::LightLayer::Block, cell) else {
+        return;
+    };
+    let Some(sky_light) = level.brightness(&*host, mod_api::LightLayer::Sky, cell) else {
+        return;
+    };
+    let cell_air = level.block(&*host, cell).is_some_and(|block| {
+        matches!(
+            block.id(&*host).as_str(),
+            "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+        )
+    });
+    let Some(cap) = place.capability(host, &mod_api::ITEM_ENERGY) else {
+        return;
+    };
+    let energy = i32::try_from(cap.amount(host)).unwrap_or(0);
+    if !light_places(block_light.max(sky_light), cell_air, energy) {
+        return;
+    }
+    if !spend(host, place, LIGHT_COST) {
+        return;
+    }
+    if let Some(state) = host.block_state_id("mininggadgets:minerslight") {
+        let _ = level.set_block(host, cell, state, mod_api::BlockUpdateFlags::CLIENTS);
+    }
+}
+
 /// Give `cost` FE back to the gadget at `place`, when a break it paid for did
 /// not happen.
 fn refund(host: &mut dyn ServerHost, place: &ItemPlace, cost: i32) {
@@ -624,6 +666,14 @@ fn candidate(host: &mut dyn ServerHost, level: LevelRef, pos: Pos) -> Candidate 
         };
     };
     let id = level.block(&*host, pos).map(|block| block.id(&*host));
+    // The laser never mines its own light (`MiningCollect.isValid`):
+    // a minerslight reads as air here, so it is never a target.
+    if id.as_deref() == Some("mininggadgets:minerslight") {
+        return Candidate {
+            air: true,
+            ..Candidate::default()
+        };
+    }
     let states = host.block_states();
     Candidate {
         air: id.as_deref().is_some_and(|id| {
@@ -724,6 +774,9 @@ fn fire(host: &mut dyn ServerHost, player: PlayerRef, hand: Hand, start: Pos, fa
         })
         .collect();
     if targets.is_empty() {
+        if light_placer_active(&upgrades) {
+            attempt_light_place(host, level, &place, start, face, range, facing);
+        }
         return;
     }
     let energy = energy_of(&data);
@@ -762,6 +815,9 @@ fn fire(host: &mut dyn ServerHost, player: PlayerRef, hand: Hand, start: Pos, fa
         hardness.push(*of_block);
         broken += 1;
         apply_freeze(host, level, &place, freeze);
+    }
+    if light_placer_active(&upgrades) {
+        attempt_light_place(host, level, &place, start, face, range, facing);
     }
     if broken > 0 {
         // The authorized break wears the held tool by one a block; the bar is the charge display, so
