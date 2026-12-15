@@ -151,6 +151,42 @@ pub fn magnet_active(upgrades: &[UpgradeEntry]) -> bool {
     active(upgrades, "magnet")
 }
 
+/// Whether a void-active break may drop at all. `drop_matches[i]` is whether
+/// drop `i` matches any filter; the caller only asks when void is active
+/// (upstream computes `blockAllowed` outright otherwise).
+pub fn block_allowed(whitelist: bool, filter_count: usize, drop_matches: &[bool]) -> bool {
+    if drop_matches.is_empty() {
+        return false;
+    }
+    if filter_count == 0 {
+        return true;
+    }
+    drop_matches
+        .iter()
+        .any(|matches| if whitelist { *matches } else { !*matches })
+}
+
+/// Where a laser break's drops go: the ground, the firing player's
+/// inventory (magnet), or nowhere (voided).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropRoute {
+    Ground,
+    Magnet,
+    Void,
+}
+
+/// The route for one break: void is the outer gate (a disallowed break
+/// drops nothing, magnet included), magnet routes inside it.
+pub fn drop_route(void_active: bool, magnet_active: bool, allowed: bool) -> DropRoute {
+    if void_active && !allowed {
+        DropRoute::Void
+    } else if magnet_active {
+        DropRoute::Magnet
+    } else {
+        DropRoute::Ground
+    }
+}
+
 /// The tier of the installed upgrade with this base name, 0 when there is none
 /// (`Upgrade.getTier`; `battery_creative` is tier 4).
 pub fn tier(upgrades: &[UpgradeEntry], name: &str) -> i32 {
@@ -729,6 +765,57 @@ mod tests {
             cost_per_block(&upgrades(&["magnet", "battery_creative"])),
             0
         );
+    }
+
+    #[test]
+    fn an_empty_filter_list_allows_everything() {
+        // RenderBlockTileEntity.blockAllowed: filters.isEmpty() -> true.
+        assert!(block_allowed(true, 0, &[false]));
+        assert!(block_allowed(false, 0, &[true]));
+        assert!(block_allowed(true, 0, &[false, false]));
+    }
+
+    #[test]
+    fn no_drops_means_not_allowed() {
+        // The matcher loop never runs on an empty drop list.
+        assert!(!block_allowed(true, 0, &[]));
+        assert!(!block_allowed(false, 1, &[]));
+    }
+
+    #[test]
+    fn whitelist_allows_only_a_matching_drop() {
+        assert!(block_allowed(true, 1, &[true]));
+        assert!(!block_allowed(true, 1, &[false]));
+        // Any one passing drop allows the whole block's drops.
+        assert!(block_allowed(true, 2, &[false, true]));
+        assert!(!block_allowed(true, 2, &[false, false]));
+    }
+
+    #[test]
+    fn blacklist_allows_only_a_nonmatching_drop() {
+        assert!(!block_allowed(false, 1, &[true]));
+        assert!(block_allowed(false, 1, &[false]));
+        assert!(block_allowed(false, 2, &[true, false]));
+        assert!(!block_allowed(false, 2, &[true, true]));
+    }
+
+    #[test]
+    fn void_wins_over_magnet_and_magnet_over_ground() {
+        assert_eq!(drop_route(true, true, false), DropRoute::Void);
+        assert_eq!(drop_route(true, false, false), DropRoute::Void);
+        assert_eq!(drop_route(true, true, true), DropRoute::Magnet);
+        assert_eq!(drop_route(true, false, true), DropRoute::Ground);
+        // Without void the allowed flag is never consulted upstream.
+        assert_eq!(drop_route(false, true, false), DropRoute::Magnet);
+        assert_eq!(drop_route(false, false, false), DropRoute::Ground);
+    }
+
+    #[test]
+    fn void_costs_210_and_void_with_magnet_235() {
+        // Config defaults: baseCost 200 + upgradeVoid 10 (+ upgradeMagnet 25).
+        assert_eq!(cost_per_block(&upgrades(&["void_junk"])), 210);
+        assert_eq!(cost_per_block(&upgrades(&["void_junk", "magnet"])), 235);
+        assert_eq!(reserve(&upgrades(&["void_junk"]), 3), 1890);
     }
 
     #[test]

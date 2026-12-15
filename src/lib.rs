@@ -93,6 +93,21 @@ impl Hooks for Mod {
         event
             .commands
             .push(Command::op("mininggadgets upgrade <name:word>", 2));
+        event
+            .commands
+            .push(Command::new("mininggadgets filter list"));
+        event
+            .commands
+            .push(Command::op("mininggadgets filter add <item:text>", 2));
+        event
+            .commands
+            .push(Command::op("mininggadgets filter remove <item:text>", 2));
+        event
+            .commands
+            .push(Command::op("mininggadgets filter clear", 2));
+        event
+            .commands
+            .push(Command::op("mininggadgets filter whitelist", 2));
     }
 
     /// The command bodies, in the acting player's own state. The arguments are
@@ -144,6 +159,29 @@ impl Hooks for Mod {
                 }
                 None => "Usage: /mininggadgets upgrade <name>".to_owned(),
             },
+            (["mininggadgets", "filter", "list"], Some(player)) => {
+                gadget::filter_list(host, player)
+                    .unwrap_or_else(|| "Hold a Mining Gadget first.".to_owned())
+            }
+            (["mininggadgets", "filter", "add"], Some(player)) => match word("item") {
+                Some(item) => {
+                    gadget::filter_add(host, player, &item).unwrap_or_else(|refusal| refusal)
+                }
+                None => "Usage: /mininggadgets filter add <item>".to_owned(),
+            },
+            (["mininggadgets", "filter", "remove"], Some(player)) => match word("item") {
+                Some(item) => {
+                    gadget::filter_remove(host, player, &item).unwrap_or_else(|refusal| refusal)
+                }
+                None => "Usage: /mininggadgets filter remove <item>".to_owned(),
+            },
+            (["mininggadgets", "filter", "clear"], Some(player)) => {
+                gadget::filter_clear(host, player).unwrap_or_else(|refusal| refusal)
+            }
+            (["mininggadgets", "filter", "whitelist"], Some(player)) => {
+                gadget::filter_toggle_whitelist(host, player).unwrap_or_else(|refusal| refusal)
+            }
+            (["mininggadgets", "filter", ..], None) => "Hold a Mining Gadget first.".to_owned(),
             (["mininggadgets", _], None) => "Hold a Mining Gadget first.".to_owned(),
             _ => return Flow::Continue,
         };

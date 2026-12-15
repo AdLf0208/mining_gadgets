@@ -21,6 +21,13 @@
 # teleported first so the chunks the fills touch are loaded.
 #
 # Default run:
+#  K  filters + void: the filter readback starts empty/whitelist; with void
+#     installed and NO filters the break still drops (upstream allows) at
+#     210 FE; a blacklist cobblestone filter then voids the stone break
+#     (ground 0, inventory 0, 210 FE), magnet+void still voids (235 FE, void
+#     is the outer gate), clearing the filter re-allows through the magnet
+#     route, and clearing the upgrades restores the plain 200 FE drop.
+#     SELFTEST=1 inverts the voided ground expectation and FAILs here.
 #  J  magnet drops: inactive, a stone break puts its cobblestone on the ground
 #     (ground 1, inventory 0, 200 FE); with the magnet upgrade installed (reply
 #     parsed exact) the same break puts it in the inventory instead (ground 0,
@@ -44,8 +51,8 @@
 #     breaks and the buffer is untouched;
 #  F  a flat buffer does nothing at all.
 #
-# SELFTEST=1 flips J's inventory assertion (I's and A's are unreachable after
-# it): it must FAIL naming the observed count, proving the scenario can fail.
+# SELFTEST=1 flips K's voided-ground assertion (J's, I's and A's are
+# unreachable after it): it must FAIL naming the observed count.
 set -Eeuo pipefail
 export LC_ALL=C
 [ -z "${MG_DEBUG:-}" ] || set -x
@@ -236,6 +243,103 @@ ctl inventory | jq -e '[.hotbar[] | select(.item == "mininggadgets:mininggadget"
 say "mininggadgets energy 10000"
 ctl wait 12 >/dev/null
 expect_energy 10000
+clear_cobble
+
+echo "== K: filters gate void (blacklist cobblestone voids, empty allows) =="
+k_reply=$(reply_of "mininggadgets filter list" 'Mining Gadget filters:')
+echo "  filter list: $k_reply"
+[ "$k_reply" = "Mining Gadget filters: empty, mode whitelist." ] \
+    || fail "the empty filter readback is '$k_reply'"
+void_reply=$(reply_of "mininggadgets upgrade void_junk" 'Mining Gadget upgrades:')
+echo "  upgrade reply: $void_reply"
+[ "$void_reply" = "Mining Gadget upgrades: void_junk, per block 210, range 1 of 1." ] \
+    || fail "the void_junk reply is '$void_reply'"
+# Void with no filters is inert upstream (the matcher allows everything):
+# the drop lands on the ground, at void's 210 FE price.
+ctl command "execute in minecraft:the_end run setblock $((X0 + 2)) 101 0 minecraft:stone" >/dev/null
+ctl wait 4 >/dev/null
+fire_at $((X0 + 2)) 101 0
+[ "$(block_name $((X0 + 2)) 101 0)" = "minecraft:air" ] || fail "the inert-void shot broke nothing"
+k_ground=$(ground_cobble); k_held=$(held_cobble)
+[ "$k_ground" = 1 ] || fail "void inert: $k_ground cobblestone on the ground, expected 1"
+[ "$k_held" = 0 ] || fail "void inert: $k_held cobblestone in the inventory, expected 0"
+echo "  void with empty filters: ground cobblestone $k_ground (allowed, inert)"
+expect_energy 9790
+clear_cobble
+say "mininggadgets energy 10000"
+ctl wait 12 >/dev/null
+k_reply=$(reply_of "mininggadgets filter add minecraft:cobblestone" 'filter added')
+echo "  filter add reply: $k_reply"
+[ "$k_reply" = "Mining Gadget filter added minecraft:cobblestone (1 filters, whitelist)." ] \
+    || fail "the filter add reply is '$k_reply'"
+k_reply=$(reply_of "mininggadgets filter whitelist" 'filter mode:')
+echo "  filter toggle reply: $k_reply"
+[ "$k_reply" = "Mining Gadget filter mode: blacklist (1 filters)." ] \
+    || fail "the filter toggle reply is '$k_reply'"
+k_reply=$(reply_of "mininggadgets filter list" 'Mining Gadget filters:')
+echo "  filter list: $k_reply"
+[ "$k_reply" = "Mining Gadget filters: minecraft:cobblestone, mode blacklist." ] \
+    || fail "the filter readback is '$k_reply'"
+# Blacklisted cobblestone + void: the stone break voids (block still breaks).
+ctl command "execute in minecraft:the_end run setblock $((X0 + 2)) 101 0 minecraft:stone" >/dev/null
+ctl wait 4 >/dev/null
+fire_at $((X0 + 2)) 101 0
+[ "$(block_name $((X0 + 2)) 101 0)" = "minecraft:air" ] || fail "the voided shot broke nothing"
+k_ground=$(ground_cobble); k_held=$(held_cobble)
+[ "$k_held" = 0 ] || fail "voided: $k_held cobblestone in the inventory, expected 0"
+if [ "$SELFTEST" = 1 ]; then
+    echo "(selftest: asserting the voided drop reached the ground)"
+    k_expect_ground=1
+else
+    k_expect_ground=0
+fi
+[ "$k_ground" = "$k_expect_ground" ] \
+    || fail "void: $k_ground cobblestone on the ground, expected $k_expect_ground"
+echo "  voided: ground cobblestone $k_ground, inventory cobblestone $k_held, block air"
+expect_energy 9790
+# Precedence: magnet inside the void gate - installed together, still voided.
+k_reply=$(reply_of "mininggadgets upgrade magnet" 'Mining Gadget upgrades:')
+echo "  upgrade reply: $k_reply"
+[ "$k_reply" = "Mining Gadget upgrades: void_junk, magnet, per block 235, range 1 of 1." ] \
+    || fail "the magnet+void reply is '$k_reply'"
+say "mininggadgets energy 10000"
+ctl wait 12 >/dev/null
+clear_cobble
+ctl command "execute in minecraft:the_end run setblock $((X0 + 2)) 101 0 minecraft:stone" >/dev/null
+ctl wait 4 >/dev/null
+fire_at $((X0 + 2)) 101 0
+[ "$(block_name $((X0 + 2)) 101 0)" = "minecraft:air" ] || fail "the magnet+void shot broke nothing"
+k_ground=$(ground_cobble); k_held=$(held_cobble)
+[ "$k_ground" = 0 ] || fail "magnet+void: $k_ground cobblestone on the ground, expected 0 (void wins)"
+[ "$k_held" = 0 ] || fail "magnet+void: $k_held cobblestone in the inventory, expected 0 (void wins)"
+echo "  magnet+void: ground cobblestone $k_ground, inventory cobblestone $k_held (void gate wins)"
+expect_energy 9765
+# Clearing the filter re-allows: void inert again, magnet routes as in J.
+k_reply=$(reply_of "mininggadgets filter clear" 'filters cleared')
+echo "  filter clear reply: $k_reply"
+[ "$k_reply" = "Mining Gadget filters cleared (0 filters, blacklist)." ] \
+    || fail "the filter clear reply is '$k_reply'"
+say "mininggadgets energy 10000"
+ctl wait 12 >/dev/null
+clear_cobble
+ctl command "execute in minecraft:the_end run setblock $((X0 + 2)) 101 0 minecraft:stone" >/dev/null
+ctl wait 4 >/dev/null
+fire_at $((X0 + 2)) 101 0
+k_ground=$(ground_cobble); k_held=$(held_cobble)
+[ "$k_ground" = 0 ] || fail "after clear: $k_ground cobblestone on the ground, expected 0 (magnet route)"
+[ "$k_held" = 1 ] || fail "after clear: $k_held cobblestone in the inventory, expected 1 (magnet route)"
+echo "  filter cleared: ground cobblestone $k_ground, inventory cobblestone $k_held (magnet route restored)"
+expect_energy 9765
+# Restore the plain gadget: whitelist default, no upgrades, 10000 FE, empty.
+k_reply=$(reply_of "mininggadgets filter whitelist" 'filter mode:')
+[ "$k_reply" = "Mining Gadget filter mode: whitelist (0 filters)." ] \
+    || fail "the mode restore reply is '$k_reply'"
+say "mininggadgets upgrade clear"
+ctl wait 12 >/dev/null
+say "mininggadgets energy 10000"
+ctl wait 12 >/dev/null
+expect_energy 10000
+expect_capacity 1000000
 clear_cobble
 
 echo "== J: magnet drops go to the inventory (225 FE), ground when inactive =="

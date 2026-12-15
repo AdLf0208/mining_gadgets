@@ -103,6 +103,49 @@ pub(crate) fn read_range(data: &Compound) -> i32 {
     }
 }
 
+/// The gadget's filter list key inside `minecraft:custom_data`.
+pub(crate) const FILTERS: &str = "mininggadgets:filters";
+/// The gadget's filter mode key (`isWhitelist` upstream; absent is whitelist).
+pub(crate) const FILTER_WHITELIST: &str = "mininggadgets:filter_whitelist";
+
+/// The filter item ids a gadget carries, in the order they were added.
+pub(crate) fn read_filters(data: &Compound) -> Vec<String> {
+    let Some(Tag::List(entries)) = data.get(&FILTERS.into()) else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|entry| match entry {
+            Tag::String(id) => Some(id.to_string_lossy()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Write the filter list; an empty list removes the key.
+pub(crate) fn write_filters(data: &mut Compound, filters: &[String]) {
+    if filters.is_empty() {
+        data.remove(&FILTERS.into());
+        return;
+    }
+    let list: Vec<Tag> = filters
+        .iter()
+        .map(|id| Tag::String(id.as_str().into()))
+        .collect();
+    data.insert(FILTERS.into(), Tag::List(list));
+}
+
+/// The filter mode: whitelist unless the byte says blacklist (upstream
+/// `getWhiteList` defaults to true).
+pub(crate) fn read_whitelist(data: &Compound) -> bool {
+    !matches!(data.get(&FILTER_WHITELIST.into()), Some(Tag::Byte(0)))
+}
+
+/// Write the filter mode byte.
+pub(crate) fn write_whitelist(data: &mut Compound, whitelist: bool) {
+    data.insert(FILTER_WHITELIST.into(), Tag::Byte(i8::from(whitelist)));
+}
+
 /// Write the range; 1 is the default and removes the key, as 0.1.0 wrote it.
 pub(crate) fn write_range(data: &mut Compound, range: i32) {
     if range == 1 {
@@ -816,6 +859,111 @@ pub(crate) fn add_upgrade(
     ))
 }
 
+/// The filter mode's word for command replies.
+fn filter_mode(data: &Compound) -> &'static str {
+    if read_whitelist(data) {
+        "whitelist"
+    } else {
+        "blacklist"
+    }
+}
+
+/// `/mininggadgets filter add <item>`: resolve the item once (caching its
+/// key for the level host's matcher) and append it to the held gadget's
+/// filter list. Refuses an unknown item and a duplicate.
+pub(crate) fn filter_add(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    item: &str,
+) -> Result<String, String> {
+    let stack =
+        held_gadget(host, player).ok_or_else(|| "Hold a Mining Gadget first.".to_owned())?;
+    if !resolve_filter_id(host, item) {
+        return Err(format!("{item} is not an item."));
+    }
+    let data = custom_data_of(&stack);
+    let mut filters = read_filters(&data);
+    if filters.iter().any(|f| f == item) {
+        return Err(format!("The gadget already filters {item}."));
+    }
+    filters.push(item.to_owned());
+    let mode = filter_mode(&data);
+    let count = filters.len();
+    edit_held(host, player, |data| write_filters(data, &filters));
+    Ok(format!(
+        "Mining Gadget filter added {item} ({count} filters, {mode})."
+    ))
+}
+
+/// `/mininggadgets filter remove <item>`: drop one entry from the held
+/// gadget's filter list; refuses an entry it does not hold.
+pub(crate) fn filter_remove(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    item: &str,
+) -> Result<String, String> {
+    let stack =
+        held_gadget(host, player).ok_or_else(|| "Hold a Mining Gadget first.".to_owned())?;
+    let data = custom_data_of(&stack);
+    let mut filters = read_filters(&data);
+    if !filters.iter().any(|f| f == item) {
+        return Err(format!("The gadget does not filter {item}."));
+    }
+    filters.retain(|f| f != item);
+    let mode = filter_mode(&data);
+    let count = filters.len();
+    edit_held(host, player, |data| write_filters(data, &filters));
+    Ok(format!(
+        "Mining Gadget filter removed {item} ({count} filters, {mode})."
+    ))
+}
+
+/// `/mininggadgets filter clear`: empty the held gadget's filter list (the
+/// mode stays as it was, as upstream's component does).
+pub(crate) fn filter_clear(host: &mut dyn ServerHost, player: PlayerRef) -> Result<String, String> {
+    let stack =
+        held_gadget(host, player).ok_or_else(|| "Hold a Mining Gadget first.".to_owned())?;
+    let mode = filter_mode(&custom_data_of(&stack));
+    edit_held(host, player, |data| write_filters(data, &[]));
+    Ok(format!(
+        "Mining Gadget filters cleared (0 filters, {mode})."
+    ))
+}
+
+/// `/mininggadgets filter list`: the held gadget's filter readback.
+pub(crate) fn filter_list(host: &mut dyn ServerHost, player: PlayerRef) -> Option<String> {
+    let stack = held_gadget(host, player)?;
+    let data = custom_data_of(&stack);
+    let filters = read_filters(&data);
+    let listed = if filters.is_empty() {
+        "empty".to_owned()
+    } else {
+        filters.join(", ")
+    };
+    Some(format!(
+        "Mining Gadget filters: {listed}, mode {}.",
+        filter_mode(&data)
+    ))
+}
+
+/// `/mininggadgets filter whitelist`: toggle the held gadget's filter mode.
+/// Upstream's screen toggle writes the same boolean.
+pub(crate) fn filter_toggle_whitelist(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+) -> Result<String, String> {
+    let stack =
+        held_gadget(host, player).ok_or_else(|| "Hold a Mining Gadget first.".to_owned())?;
+    let data = custom_data_of(&stack);
+    let next = !read_whitelist(&data);
+    let count = read_filters(&data).len();
+    edit_held(host, player, |data| write_whitelist(data, next));
+    let mode = if next { "whitelist" } else { "blacklist" };
+    Ok(format!(
+        "Mining Gadget filter mode: {mode} ({count} filters)."
+    ))
+}
+
 /// Change the held gadget's component data in one transaction.
 fn edit_held(
     host: &mut dyn ServerHost,
@@ -874,12 +1022,51 @@ pub(crate) fn remember_gadget_keys(keys: Vec<mod_api::ItemKey>) {
     let _ = GADGET_KEYS.set(keys);
 }
 
-/// `Hooks::block_drops` for a laser break: when the tool is a magnet gadget,
-/// take its drops (and experience) off the ground list into the queue the
-/// next server tick gives the firing player. Anything else — another mod's
-/// break, a hand break, a gadget without the magnet on — keeps vanilla's
-/// drops exactly as built. Returns nothing: the drained list is empty, so
-/// nothing spawns for the routed break.
+/// Filter item ids resolved to their process-local keys this session.
+/// Resolution needs a `Host` (`ItemsHost::item_key`), which the
+/// `block_drops` hook's level host is not; the filter commands resolve on
+/// add, and unresolved saved filters are noted in `FILTER_WANTED` for the
+/// next server tick to resolve (until then they match nothing).
+static FILTER_KEYS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, mod_api::ItemKey>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Filter ids seen at a break before they were resolved.
+static FILTER_WANTED: std::sync::LazyLock<std::sync::Mutex<Vec<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+
+/// Resolve a filter item id to its key through the server host, caching it
+/// for the level host's later reads. False when the id names no item.
+pub(crate) fn resolve_filter_id(host: &mut dyn ServerHost, id: &str) -> bool {
+    if FILTER_KEYS
+        .lock()
+        .expect("the filter key cache is never poisoned")
+        .contains_key(id)
+    {
+        return true;
+    }
+    let Ok(identifier) = mod_api::Identifier::parse(id) else {
+        return false;
+    };
+    match host.item_key(&identifier) {
+        Some(key) => {
+            FILTER_KEYS
+                .lock()
+                .expect("the filter key cache is never poisoned")
+                .insert(id.to_owned(), key);
+            true
+        }
+        None => false,
+    }
+}
+
+/// `Hooks::block_drops` for a laser break. Void is the outer gate: with
+/// void installed and the filter matcher disallowing the block, its drops
+/// and experience are deleted (nothing queues, nothing spawns). An allowed
+/// magnet break takes its drops (and experience) off the ground list into
+/// the queue the next server tick gives the firing player. Anything else —
+/// another mod's break, a hand break, a gadget with neither upgrade on —
+/// keeps vanilla's drops exactly as built.
 pub(crate) fn on_block_drops(event: &mut mod_api::BlockDropsEvent<'_>) {
     let (Some(breaker), Some(tool)) = (event.breaker, event.tool) else {
         return;
@@ -890,9 +1077,58 @@ pub(crate) fn on_block_drops(event: &mut mod_api::BlockDropsEvent<'_>) {
     if !keys.contains(&tool.item()) {
         return;
     }
-    let upgrades = read_upgrades(&custom_data_of(tool));
-    if !crate::runtime::magnet_active(&upgrades) {
+    let data = custom_data_of(tool);
+    let upgrades = read_upgrades(&data);
+    let void_active = crate::runtime::active(&upgrades, "void_junk");
+    let magnet = crate::runtime::magnet_active(&upgrades);
+    if !void_active && !magnet {
         return;
+    }
+    let allowed = if void_active {
+        let filters = read_filters(&data);
+        let cache = FILTER_KEYS
+            .lock()
+            .expect("the filter key cache is never poisoned");
+        let mut resolved: Vec<Option<mod_api::ItemKey>> = Vec::with_capacity(filters.len());
+        let mut wanted: Vec<String> = Vec::new();
+        for id in &filters {
+            match cache.get(id) {
+                Some(key) => resolved.push(Some(*key)),
+                None => {
+                    resolved.push(None);
+                    wanted.push(id.clone());
+                }
+            }
+        }
+        drop(cache);
+        if !wanted.is_empty() {
+            FILTER_WANTED
+                .lock()
+                .expect("the filter wanted list is never poisoned")
+                .extend(wanted);
+        }
+        let drop_matches: Vec<bool> = event
+            .drops
+            .iter()
+            .map(|drop| {
+                resolved.iter().flatten().any(|key| {
+                    let filter = ItemStack::of(*key);
+                    drop.stack.same_item(&filter) && drop.stack.same_components(&filter)
+                })
+            })
+            .collect();
+        crate::runtime::block_allowed(read_whitelist(&data), filters.len(), &drop_matches)
+    } else {
+        true
+    };
+    match crate::runtime::drop_route(void_active, magnet, allowed) {
+        crate::runtime::DropRoute::Ground => return,
+        crate::runtime::DropRoute::Void => {
+            event.drops.clear();
+            event.experience = 0;
+            return;
+        }
+        crate::runtime::DropRoute::Magnet => {}
     }
     let drops = std::mem::take(&mut *event.drops);
     let stacks: Vec<ItemStack> = drops
@@ -929,6 +1165,16 @@ pub(crate) fn on_block_drops(event: &mut mod_api::BlockDropsEvent<'_>) {
 /// remainder. A player who has left gets the stacks back on the ground
 /// where their break happened.
 pub(crate) fn drain_magnet(host: &mut dyn ServerHost) {
+    // Resolve any filter ids a break met before they were cached (saved
+    // gadgets after a load), so the next break matches against them.
+    let wanted = std::mem::take(
+        &mut *FILTER_WANTED
+            .lock()
+            .expect("the filter wanted list is never poisoned"),
+    );
+    for id in &wanted {
+        resolve_filter_id(&mut *host, id);
+    }
     let pending = {
         let mut queue = PENDING_MAGNET
             .lock()
@@ -1103,6 +1349,39 @@ mod tests {
             "Mining Gadget: 2000000/2000000 FE, per block 200, range 1 of 1, \
              upgrades battery_1, t=42"
         );
+    }
+
+    #[test]
+    fn the_filters_round_trip_through_the_component() {
+        let mut data = Compound::new();
+        assert!(read_filters(&data).is_empty());
+        write_filters(
+            &mut data,
+            &[
+                "minecraft:cobblestone".to_owned(),
+                "minecraft:dirt".to_owned(),
+            ],
+        );
+        assert_eq!(
+            read_filters(&data),
+            ["minecraft:cobblestone", "minecraft:dirt"]
+        );
+        write_filters(&mut data, &[]);
+        assert!(read_filters(&data).is_empty());
+        assert!(
+            at(&data, FILTERS).is_none(),
+            "an empty filter list is stored as no key"
+        );
+    }
+
+    #[test]
+    fn the_filter_mode_defaults_to_whitelist() {
+        let mut data = Compound::new();
+        assert!(read_whitelist(&data), "upstream getWhiteList defaults true");
+        write_whitelist(&mut data, false);
+        assert!(!read_whitelist(&data));
+        write_whitelist(&mut data, true);
+        assert!(read_whitelist(&data));
     }
 
     #[test]

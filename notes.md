@@ -300,8 +300,9 @@ parameters) and the `SizeMode` variants slice 1 never constructs.
    (the drops are rolled with an enchanted gadget stack). Efficiency only
    shortens the cooldown, as upstream's does via the dig time. **Magnet
    superseded in 0.2.4** — see the magnet section below (drops route to the
-   firing player's inventory; freezing, light placer and void junk remain
-   unported here).
+   firing player's inventory); **void junk landed in 0.2.5** once the filter
+   surface below unblocked it (void is the outer gate over magnet routing);
+   freezing and light placer remain unported here.
 6. **No energy interop beyond the buffer**: the gadget answers
    `Capabilities.Energy.ITEM` and keeps its charge in `custom_data`, so a
    charging block from another port can fill it, but this slice ships no charger
@@ -1047,3 +1048,212 @@ the inactive control drops on the ground at 200 FE; magnet+void precedence
 follows upstream's stored-upgrade order and is stated at the gate;
 `SELFTEST=1` inverts the ground expectation and must FAIL EXIT:1 naming the
 observed count.
+
+## Void Junk upgrade (blocked(gadget-filters), 2026-12-15)
+
+Audit close only — no code changed, package stays 0.2.4 (140375 B, sha256
+29c7df8fa5358ea84d607c2bb6f24492061b45a269007ec34ec67d22d7164250, re-measured
+unchanged). Evidence: `ports/_shared/evidence/mininggadgets/voidjunk/gate.log`.
+Upstream was re-read at tag v1.18.8 `37b5fcc8f8615e216944f6ebdd6ba3ff4bfe4481`
+(clone deleted after the gate log).
+
+Gate finding: upstream void is **filter-gated**, not a blanket delete.
+`RenderBlockTileEntity.setBlockAllowed()` (lines 523-557) leaves
+`blockAllowed` true when void is inactive; with void active it recomputes
+from the gadget's filter list via the static matcher at lines 66-89, where
+an **empty filter list returns true immediately (everything allowed)** and
+otherwise any one passing drop (whitelist contains / blacklist misses)
+allows the whole block. The filters live in the gadget's 30-slot ghost
+inventory (`MiningProperties.getFiltersAsList`, lines 203-211) set through
+the settings/filter screens that this port does not carry (deviations
+item 3). The port's filters are therefore always empty, under which
+upstream void is inert — drops (and magnet routing) proceed normally while
+the 210 FE price (baseCost 200 at `Config.java:68-69` + upgradeVoid 10 at
+`Config.java:78-79`, wired at `Upgrade.java:30`) is still charged, as the
+port already charges today. Cost re-derived at the gate; identity cites:
+`Upgrade.java:30`, item `upgrade_void_junk` at `Registration.java:79`,
+lang "Voids blocks! (adds filtering too)" at `GeneratorLanguage.java:55`.
+
+Precedence verdict: void is the outer gate. `blockAllowed` wraps the whole
+drops/experience block (`RenderBlockTileEntity.java:459`), magnet mode is
+consulted only inside it (line 461), and experience handling in void mode
+is deletion too — a disallowed block grants no orb and no player experience
+(lines 476-484 are inside the gate). So magnet+void with a disallowing
+filter yields nothing anywhere at 235 FE (200+25+10); with an allowing
+filter (or none) the landed magnet routing applies unchanged. The pin
+route itself is proven by the magnet slice (`block_drops` deletion =
+drain the vec, queue nothing, zero experience); what is absent is the
+trigger surface.
+
+**Blocked: `blocked(gadget-filters)`.** Missing precisely: the gadget
+filter list component (ghost inventory) plus its whitelist/blacklist mode
+and a way to set them (settings/filter screen, or a harness command writing
+the same component as this port's other controls). Unblock condition: a
+slice landing that filter surface (component + command or screen +
+`ItemStack.matches` semantics) makes void routing a small branch ahead of
+the magnet branch in `on_block_drops`, with black/whitelist legs proving
+disallow (ground 0, inventory 0, no exp) and allow (magnet routing intact).
+No version bump (0.2.5 not created), no changelog; the 0.2.4 package and
+all magnet/battery/laser coverage rows stand as-is.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+Gadget filter surface (the `blocked(gadget-filters)` unblock condition
+above; deviations item 3 remainder, settings/filter screens). Land the
+filter list as a component the harness command can write first — e.g.
+`/mininggadgets filter add/remove/clear` plus a whitelist toggle — carrying
+item ids (and component matching as upstream `ItemStack.matches` does), then
+re-derive upstream's matcher (`RenderBlockTileEntity.java:66-89`) in the
+pure runtime with unit tests for empty-list allow, whitelist hit/miss and
+blacklist hit/miss. Concrete assertion: with a blacklist filter matching
+cobblestone and void installed, firing at stone leaves ground 0 and
+inventory 0 at 210 FE with no experience orb; the same shot with the filter
+cleared drops normally; `SELFTEST=1` inverts the ground expectation and
+must FAIL EXIT:1. That slice then unblocks void routing itself.
+
+## Gadget filter surface + void routing (0.2.5, 2026-12-15)
+
+The filter surface landed and void routing with it (scope decision recorded
+in the gate log: composition proven, so void is in scope this slice, ending
+the `blocked(gadget-filters)` close above). Evidence:
+`ports/_shared/evidence/mininggadgets/filtersurface/` (gate log first).
+Upstream was re-read at tag v1.18.8 `37b5fcc8f8615e216944f6ebdd6ba3ff4bfe4481`
+(clone deleted after the gate log).
+
+### Gate cites and matcher table
+
+Upstream filter system: ghost inventory of 30 slots over the gadget's
+`itemstack_handler` component (`MiningProperties.getFiltersAsList:203-211`,
+`DataComponentHandler`, `MGDataComponents.java:21`); whitelist boolean
+component (`MGDataComponents.java:35`, default **true** at
+`MiningProperties.java:137-141`). Write path upstream is the settings/filter
+screens (`MiningSettingScreen`, `FilterScreen`/`FilterContainer`); the port
+writes the same state through harness commands, as it already does for
+upgrades, energy and range. Matcher (`RenderBlockTileEntity.java:66-89`),
+re-derived as pure `runtime::block_allowed` + `runtime::drop_route`:
+
+| Case | Upstream | Port rule |
+|---|---|---|
+| No void active | allow (route by magnet) | `drop_route(false, magnet, _)` → Magnet/Ground |
+| Void + empty filters | allow (return true on first drop) | `block_allowed(_, 0, non-empty)` → true |
+| Void + no drops | disallow (loop never runs) → false | `block_allowed(_, _, [])` → false |
+| Whitelist + a matching drop | allow | any matches → true |
+| Whitelist + no match | disallow | all false → false |
+| Blacklist + a matching drop only | disallow | all true → false |
+| Blacklist + a non-matching drop | allow | any false → true |
+
+Precedence (void gate verdict): void outer, magnet inside
+(`RenderBlockTileEntity.java:459/461`); a disallowed break drops nothing
+and grants no experience. Cost derivation: baseCost 200
+(`Config.java:68-69`) + upgradeVoid 10 (`Config.java:78-79`) = 210 with
+void; + upgradeMagnet 25 (`Config.java:76-77`) = 235 with both. Port
+`ItemStack.matches` equivalent: same item and same components
+(`same_item` + `same_components`, host-free) against the plain stack
+`ItemStack::of(filter_key)` — filters resolve to keys at command time
+(`ItemsHost::item_key`) into a session cache, since the `block_drops`
+level host resolves no item ids. Recorded deviations: filters are plain
+stacks only (an upstream ghost stack carrying components matches only
+equally-componented drops; the port matches the plain stack); a saved
+filter first met after a load matches nothing until the next server tick
+resolves it (cache-miss window); settings/filter screens remain unported
+(item 3 remainder) behind the equivalent harness commands.
+
+### What landed (0.2.5)
+
+- Component: `mininggadgets:filters` (string id list, absent = empty) and
+  `mininggadgets:filter_whitelist` (byte, absent = whitelist) in the
+  gadget's `custom_data`, beside upgrades/range/energy.
+- Commands (all parsed replies pinned in game): `filter add <item:text>`
+  (greedy text carries the colon; unknown item and duplicate refused),
+  `filter remove <item:text>`, `filter clear`, `filter list` (readback),
+  `filter whitelist` (toggle). Replies name the count and mode.
+- Routing: `on_block_drops` now computes the route first — void active and
+  matcher disallowing deletes the drops and zeroes experience (nothing
+  queues, nothing spawns, no orb); allowed breaks keep the magnet queue or
+  plain ground drops exactly as 0.2.4. Unresolved filter ids are noted for
+  next-tick resolution in `drain_magnet`.
+
+### TDD and ladder
+
+Red first, forwarded (`test-red.log`): 44 passed, 6 failed (matcher
+empty/whitelist/blacklist, precedence route, filter codec round-trip and
+mode default under stubs; the 42 baseline intact). Green: **50 passed**.
+Clippy `--all-targets --offline -- -D warnings` exit 0 forwarded; fmt
+`--check` exit 0 forwarded after applying its hunks locally (forwarded
+`cargo fmt` does not pull sources back; the write attempt is
+`sdk-fmt-write.log`); package build x2 forwarded byte-identical;
+`cargo horizon-mod check` exit 0; `fits` full-hash `7ec3f5b made for`
+exit 0; `verify-sdk-package.py` 1/1 forwarded and fresh local (tests line
+50 after the final top-level log refresh; the forwarded run reads the
+remote's stale 35 line as before). Queue at decisions: local slots
+saturated (5/5, 10-17 waiting), so every compile step forwarded first.
+Launcher binary per leg (released 0.2.110 primary, per repin): game build —
+forwarded released EXIT:7 fresh (far-side Nightly gap), then scoped-local
+released attempt 1 EXIT:10 on a shared-instance race (a concurrent
+disenchanting_table build took the built-tag scan; mininggadgets itself
+compiled as native-7ec3f5b-d7ccc7b0b835), retry EXIT:0 exporting that same
+tag, **no pin-built override used anywhere this slice**. E2E legs:
+forwarded attempts EXIT:1 at the far-side export build (kept); local legs
+on the released-launcher export.
+
+### In-game proof (new bytes, phases K then J, I, A-H in one run)
+
+Default leg `e2e-pass.log` **PASS + EXIT:0**: readback exact `Mining Gadget
+filters: empty, mode whitelist.`; void install reply exact `Mining Gadget
+upgrades: void_junk, per block 210, range 1 of 1.`; **void inert with empty
+filters** — ground cobblestone 1 at buffer 9790 (210 exact, upstream allow
+proven in game); add reply exact `Mining Gadget filter added
+minecraft:cobblestone (1 filters, whitelist).`; toggle reply exact
+`Mining Gadget filter mode: blacklist (1 filters).`; readback exact
+`Mining Gadget filters: minecraft:cobblestone, mode blacklist.`;
+**voided break exact** — block air, ground 0, inventory 0, buffer 9790 (no
+exp leg: stone grants none and the Void branch zeroes experience by
+construction, unit-covered by the route rule); precedence reply exact
+`Mining Gadget upgrades: void_junk, magnet, per block 235, range 1 of 1.`
+and the magnet+void break still voids at buffer 9765 (235 exact);
+filter-clear reply exact, after which the same break routes through
+magnet (ground 0, inventory 1, 9765); mode restore, upgrade clear and
+energy reset verified by readback, then magnet J, battery I, phases A-H
+and the unmodded control (`items: none`) all green in the same run.
+SELFTEST leg **FAIL + EXIT:1** at phase K: `void: 0 cobblestone on the
+ground, expected 1`, naming the observed count. Coverage: filter
+command/readback rows `tested`; matcher rows `tested` (unit: empty allow,
+empty-drops disallow, whitelist and blacklist hit/miss any-drop semantics;
+in game: empty-allow inert void, blacklist void, precedence, cleared
+re-allow); component-differentiated filters and the cache-miss window are
+recorded deviations above; settings and filter **screens** remain
+`not ported` (item 3 remainder), as do freezing and light placer (item 5)
+and creative battery fill-on-install.
+
+### Changelog for 0.2.5
+
+The gadget now carries a filter list with a whitelist/blacklist mode, set
+with `/mininggadgets filter add`, `remove`, `clear`, `list` and
+`whitelist`. With Void Junk installed, a break the matcher disallows —
+blacklist mode with a matching drop, or whitelist mode with none — voids
+its drops and experience entirely, at void's 210 FE per block (235 FE with
+the magnet also installed, which the void gate still wins over). With no
+filters configured, void stays inert exactly as upstream allows, and
+clearing the filters restores the previous routing at once. Proved in
+game: empty-allow inert void, blacklist voided break (ground 0, inventory
+0, block broken), magnet+void precedence, cleared re-allow through the
+magnet, and every earlier phase unchanged. Package: 163 entries, 143444 B,
+sha256 58575c605a766078b8841c80de4b801fed12c7c4cc3bce35ec4accadb959a595.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+Freezing upgrade effect (gap line: deviations item 5 remainder, "Freezing
+… are charged per operation" costs; upstream `Upgrade.FREEZING` with
+per-operation config pricing). Gate first whether pin 7ec3f5b can turn a
+targeted fluid/block into ice or frosted ice from the laser's break path
+(the authorized break's candidate read already distinguishes fluids), and
+re-derive its cost rule from `Config` at the gate. Concrete assertion if
+expressible: with `freezing` active, firing at a waterlogged or still-water
+target in range leaves frosted ice or ice in the aimed cell at the gated
+FE price with the buffer delta quoted; the inactive control leaves the
+water untouched at 200 FE; `SELFTEST=1` inverts the cell expectation and
+must FAIL EXIT:1 naming the observed block.
