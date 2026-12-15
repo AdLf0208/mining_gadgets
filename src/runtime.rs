@@ -358,6 +358,31 @@ pub fn bar_damage(energy: i32) -> u32 {
     (MAX_ENERGY - energy.clamp(0, MAX_ENERGY)) as u32
 }
 
+/// The gadget buffer's capacity for the installed upgrades: upstream's
+/// `UpgradeBatteryLevels` power for the installed battery tier, replacing the
+/// base buffer rather than adding to it (`EnergyStorageItemstack.updatedMaxEnergy`
+/// sets the max outright). Defaults at v1.18.8 (`Config`): tier 1 battery1
+/// 2,000,000, tier 2 battery2 5,000,000, tier 3 battery3 10,000,000, creative
+/// `Integer.MAX_VALUE`; no battery (or an inactive one) is `MAX_ENERGY`.
+pub fn capacity(upgrades: &[UpgradeEntry]) -> i32 {
+    match tier(upgrades, "battery_1") {
+        1 => 2_000_000,
+        2 => 5_000_000,
+        3 => 10_000_000,
+        4 => i32::MAX,
+        _ => MAX_ENERGY,
+    }
+}
+
+/// The bar damage within the item's fixed `max_damage` (1,000,000): the missing
+/// share of `capacity`, as upstream's bar ratio `stored/max` reads. At the base
+/// capacity this is [`bar_damage`].
+pub fn bar_damage_for(energy: i32, capacity: i32) -> u32 {
+    let cap = i64::from(capacity).max(1);
+    let held = i64::from(energy).clamp(0, cap);
+    ((i64::from(MAX_ENERGY) * (cap - held)) / cap) as u32
+}
+
 /// The face of the block at `block` that the hit point `point` lies on: the
 /// axis the point is furthest from the block's centre on, and its sign. A ray
 /// that met nothing outside the centre (a bounding-box hit exactly on the
@@ -658,6 +683,42 @@ mod tests {
         // A value outside the buffer never makes the bar negative.
         assert_eq!(bar_damage(-5), MAX_ENERGY as u32);
         assert_eq!(bar_damage(MAX_ENERGY + 5), 0);
+    }
+
+    #[test]
+    fn battery_tiers_set_the_capacity() {
+        // Config defaults at v1.18.8: maxPower 1000000, battery1 2000000,
+        // battery2 5000000, battery3 10000000; creative is Integer.MAX_VALUE.
+        assert_eq!(capacity(&[]), 1_000_000);
+        assert_eq!(capacity(&upgrades(&["silk"])), 1_000_000);
+        assert_eq!(capacity(&upgrades(&["battery_1"])), 2_000_000);
+        assert_eq!(capacity(&upgrades(&["battery_2"])), 5_000_000);
+        assert_eq!(capacity(&upgrades(&["battery_3"])), 10_000_000);
+        assert_eq!(capacity(&upgrades(&["battery_creative"])), i32::MAX);
+    }
+
+    #[test]
+    fn an_inactive_battery_leaves_the_base_capacity() {
+        let off = vec![UpgradeEntry {
+            name: "battery_1".to_owned(),
+            active: false,
+        }];
+        assert_eq!(capacity(&off), 1_000_000);
+    }
+
+    #[test]
+    fn the_bar_scales_with_the_capacity() {
+        assert_eq!(bar_damage_for(2_000_000, 2_000_000), 0);
+        assert_eq!(bar_damage_for(0, 2_000_000), MAX_ENERGY as u32);
+        // Three quarters full of a 2,000,000 buffer shows a quarter missing
+        // of the item's own 1,000,000 damage range.
+        assert_eq!(bar_damage_for(1_500_000, 2_000_000), 250_000);
+        assert_eq!(bar_damage_for(1_000_000, 2_000_000), 500_000);
+        // Outside the buffer clamps, as bar_damage always has.
+        assert_eq!(bar_damage_for(-5, 2_000_000), MAX_ENERGY as u32);
+        assert_eq!(bar_damage_for(3_000_000, 2_000_000), 0);
+        // The base capacity keeps bar_damage's readings.
+        assert_eq!(bar_damage_for(9800, MAX_ENERGY), bar_damage(9800));
     }
 
     #[test]

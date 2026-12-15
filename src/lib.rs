@@ -24,8 +24,6 @@ use mod_api::{
     UseItemEvent,
 };
 
-use crate::runtime::MAX_ENERGY;
-
 #[derive(Default)]
 struct Mod;
 
@@ -106,8 +104,8 @@ impl Hooks for Mod {
                 .unwrap_or_else(|| "Hold a Mining Gadget first.".to_owned()),
             (["mininggadgets", "energy"], Some(player)) => match integer("amount") {
                 Some(amount) => match gadget::set_energy(host, player, amount) {
-                    Some(energy) => {
-                        format!("Mining Gadget energy set to {energy}/{MAX_ENERGY} FE.")
+                    Some((energy, capacity)) => {
+                        format!("Mining Gadget energy set to {energy}/{capacity} FE.")
                     }
                     None => "Hold a Mining Gadget first.".to_owned(),
                 },

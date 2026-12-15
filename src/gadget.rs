@@ -22,9 +22,9 @@ use mod_api::{
 };
 
 use crate::runtime::{
-    Candidate, MAX_ENERGY, MIN_BEAM_RANGE, Pos, SizeMode, UpgradeEntry, affordable, bar_damage,
-    break_ticks, clamp_range, collect, cost_per_block, facing_from_yaw, is_valid, max_range,
-    reserve, tier,
+    Candidate, MIN_BEAM_RANGE, Pos, SizeMode, UpgradeEntry, affordable, bar_damage_for,
+    break_ticks, capacity, clamp_range, collect, cost_per_block, facing_from_yaw, is_valid,
+    max_range, reserve, tier,
 };
 
 /// The three gadget tiers of the jar, all the same item class upstream.
@@ -112,18 +112,21 @@ pub(crate) fn write_range(data: &mut Compound, range: i32) {
     }
 }
 
-/// The FE one gadget holds: the int `horizon_energy`, 0 when it holds none.
+/// The FE one gadget holds: the int `horizon_energy`, 0 when it holds none,
+/// clamped to the capacity its installed battery tier sets.
 pub(crate) fn energy_of(data: &Compound) -> i32 {
+    let cap = capacity(&read_upgrades(data));
     match data.get(&ENERGY.into()) {
-        Some(Tag::Int(energy)) => (*energy).clamp(0, MAX_ENERGY),
+        Some(Tag::Int(energy)) => (*energy).clamp(0, cap),
         _ => 0,
     }
 }
 
-/// Keep `energy` as the gadget's charge, clamped to the buffer; 0 removes the
-/// key, so a flat gadget is the data of a new one again.
+/// Keep `energy` as the gadget's charge, clamped to the buffer its upgrades
+/// set; 0 removes the key, so a flat gadget is the data of a new one again.
 pub(crate) fn apply_energy(data: &mut Compound, energy: i32) {
-    match energy.clamp(0, MAX_ENERGY) {
+    let cap = capacity(&read_upgrades(data));
+    match energy.clamp(0, cap) {
         0 => {
             data.remove(&ENERGY.into());
         }
@@ -187,7 +190,7 @@ impl Sight {
         format!(
             "Mining Gadget: {}/{} FE, per block {}, range {} of {}, upgrades {}, t={}",
             self.energy,
-            MAX_ENERGY,
+            capacity(&self.upgrades),
             self.cost,
             self.range,
             self.max_range,
@@ -238,8 +241,9 @@ fn edit_data(stack: &mut ItemStack, change: impl FnOnce(&mut Compound)) {
     let mut data = custom_data_of(stack);
     change(&mut data);
     let energy = energy_of(&data);
+    let cap = capacity(&read_upgrades(&data));
     write_custom_data(stack, data);
-    stack.set_damage(bar_damage(energy));
+    stack.set_damage(bar_damage_for(energy, cap));
 }
 
 /// One item of `stack` (a stack of one) with `amount` more or fewer FE: what it
@@ -254,8 +258,9 @@ fn moved_toward(stack: &mut ItemStack, target: i32) -> i32 {
 // The item energy capability (`Capabilities.Energy.ITEM`, API 307)
 // ---------------------------------------------------------------------------
 
-/// The gadget's FE buffer as `Capabilities.Energy.ITEM`: 1,000,000 FE, as much
-/// per call as the buffer's room or contents, kept in the item where it lives
+/// The gadget's FE buffer as `Capabilities.Energy.ITEM`: the capacity its
+/// installed battery tier sets (1,000,000 FE without one), as much per call as
+/// the buffer's room or contents, kept in the item where it lives
 /// (the write rewrites that item in the caller's transaction).
 pub(crate) struct GadgetEnergy {
     place: ItemPlace,
@@ -265,6 +270,14 @@ impl GadgetEnergy {
     /// The buffer of the gadget at `place`.
     pub(crate) fn new(place: ItemPlace) -> Self {
         Self { place }
+    }
+
+    /// The capacity the gadget at the place carries (its battery tier's).
+    fn capacity_at(&self, host: &mut dyn ServerHost) -> i32 {
+        match self.place.stack(host) {
+            Some(stack) => capacity(&read_upgrades(&custom_data_of(&stack))),
+            None => capacity(&[]),
+        }
     }
 
     /// What the gadget at the place holds now.
@@ -314,17 +327,15 @@ impl EnergyHandler for GadgetEnergy {
         u32::try_from(self.held(host)).unwrap_or(0)
     }
 
-    fn capacity(&self, _: &mut dyn ServerHost) -> u32 {
-        u32::try_from(MAX_ENERGY).unwrap_or(u32::MAX)
+    fn capacity(&self, host: &mut dyn ServerHost) -> u32 {
+        u32::try_from(self.capacity_at(host)).unwrap_or(u32::MAX)
     }
 
     fn insert(&self, host: &mut dyn ServerHost, tx: &Transaction, amount: u32) -> u32 {
         let held = self.held(host);
-        let room = MAX_ENERGY.saturating_sub(held);
-        let went = i32::try_from(amount)
-            .unwrap_or(i32::MAX)
-            .min(MAX_ENERGY)
-            .min(room);
+        let cap = self.capacity_at(host);
+        let room = cap.saturating_sub(held);
+        let went = i32::try_from(amount).unwrap_or(i32::MAX).min(cap).min(room);
         if went <= 0 {
             return 0;
         }
@@ -333,10 +344,8 @@ impl EnergyHandler for GadgetEnergy {
 
     fn extract(&self, host: &mut dyn ServerHost, tx: &Transaction, amount: u32) -> u32 {
         let held = self.held(host);
-        let took = i32::try_from(amount)
-            .unwrap_or(i32::MAX)
-            .min(MAX_ENERGY)
-            .min(held);
+        let cap = self.capacity_at(host);
+        let took = i32::try_from(amount).unwrap_or(i32::MAX).min(cap).min(held);
         if took <= 0 {
             return 0;
         }
@@ -389,13 +398,15 @@ fn on_cooldown(host: &mut dyn ServerHost, player: PlayerRef, place: &ItemPlace) 
 }
 
 /// Puts the gadget's bar back to its charge. The player-authorized break wears the held tool by one a
-/// block, and this stack's damage *is* the charge display (`MAX_ENERGY - energy`), so the wear would
-/// show as a drained battery.
+/// block, and this stack's damage *is* the charge display (the missing share of its capacity), so the
+/// wear would show as a drained battery.
 fn refresh_bar(host: &mut dyn ServerHost, place: &ItemPlace) {
     let _ = host.transaction(|host, tx| {
         Ok::<bool, Infallible>(place.edit(host, tx, |stack| {
-            let energy = energy_of(&custom_data_of(stack));
-            stack.set_damage(bar_damage(energy));
+            let data = custom_data_of(stack);
+            let energy = energy_of(&data);
+            let cap = capacity(&read_upgrades(&data));
+            stack.set_damage(bar_damage_for(energy, cap));
         }))
     });
 }
@@ -682,7 +693,7 @@ pub(crate) fn tooltip(_host: &dyn ClientHost, event: &mut TooltipEvent<'_>) {
             "mininggadgets.gadget.energy",
             vec![
                 Text::literal(energy.to_string()),
-                Text::literal(MAX_ENERGY.to_string()),
+                Text::literal(capacity(&upgrades).to_string()),
             ],
         ),
         0xFF55FF55,
@@ -730,16 +741,22 @@ pub(crate) fn info_line(host: &mut dyn ServerHost, player: PlayerRef) -> Option<
 }
 
 /// `/mininggadgets energy <amount>`: charge or drain the held gadget to `amount`
-/// FE, answering what it now holds.
-pub(crate) fn set_energy(host: &mut dyn ServerHost, player: PlayerRef, target: i32) -> Option<i32> {
-    held_gadget(host, player)?;
+/// FE (clamped to its battery tier's capacity), answering what it now holds
+/// and that capacity.
+pub(crate) fn set_energy(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    target: i32,
+) -> Option<(i32, i32)> {
+    let stack = held_gadget(host, player)?;
+    let cap = capacity(&read_upgrades(&custom_data_of(&stack)));
     let place = ItemPlace::PlayerHand {
         player: player.uuid(),
         hand: Hand::Main,
     };
     let energy = place.capability(host, &mod_api::ITEM_ENERGY)?;
     let held = i32::try_from(energy.amount(host)).unwrap_or(i32::MAX);
-    let target = target.clamp(0, MAX_ENERGY);
+    let target = target.clamp(0, cap);
     if target > held {
         let offer = u32::try_from(target - held).unwrap_or(u32::MAX);
         let _ = host.transaction(|host, tx| Ok::<u32, Infallible>(energy.insert(host, tx, offer)));
@@ -747,7 +764,7 @@ pub(crate) fn set_energy(host: &mut dyn ServerHost, player: PlayerRef, target: i
         let want = u32::try_from(held - target).unwrap_or(u32::MAX);
         let _ = host.transaction(|host, tx| Ok::<u32, Infallible>(energy.extract(host, tx, want)));
     }
-    Some(i32::try_from(energy.amount(host)).unwrap_or(0))
+    Some((i32::try_from(energy.amount(host)).unwrap_or(0), cap))
 }
 
 /// `/mininggadgets range <size>`: set the held gadget's mining range, never past
@@ -818,7 +835,7 @@ fn edit_held(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::{BASE_COST, cost_per_block};
+    use crate::runtime::{BASE_COST, MAX_ENERGY, cost_per_block};
 
     fn upgrades(names: &[&str]) -> Vec<UpgradeEntry> {
         names.iter().map(|name| UpgradeEntry::new(name)).collect()
@@ -929,6 +946,26 @@ mod tests {
         assert_eq!(energy_of(&data), MAX_ENERGY);
         apply_energy(&mut data, -5_000);
         assert_eq!(energy_of(&data), 0, "a negative charge is no charge");
+    }
+
+    #[test]
+    fn a_battery_upgrade_raises_the_clamp_and_the_info_denominator() {
+        let mut data = Compound::new();
+        write_upgrades(&mut data, &upgrades(&["battery_1"]));
+        apply_energy(&mut data, 1_500_000);
+        assert_eq!(energy_of(&data), 1_500_000, "above the base buffer");
+        apply_energy(&mut data, 2_500_000);
+        assert_eq!(
+            energy_of(&data),
+            2_000_000,
+            "clamped at the tier-1 capacity"
+        );
+        let sight = Sight::of_data(&data, 42);
+        assert_eq!(
+            sight.line(),
+            "Mining Gadget: 2000000/2000000 FE, per block 200, range 1 of 1, \
+             upgrades battery_1, t=42"
+        );
     }
 
     #[test]

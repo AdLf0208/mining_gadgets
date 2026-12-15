@@ -21,6 +21,13 @@
 # teleported first so the chunks the fills touch are loaded.
 #
 # Default run:
+#  I  battery capacity: with no battery the info denominator is 1000000; the
+#     battery_1 upgrade (reply parsed exact) raises it to 2000000 (upstream
+#     Config battery1 default, UpgradeBatteryLevels tier 1), 1500000 FE then
+#     reads back, a second battery tier is refused with the denominator
+#     unchanged, and clear restores 1000000/10000 for phase A. SELFTEST=1
+#     inverts the tier-1 denominator expectation and FAILs here, naming the
+#     observed 2000000.
 #  A  a stone block at 202,101,0 aimed at its west face -> it becomes air, it
 #     drops one cobblestone, and the buffer falls by exactly 200 FE;
 #  B  a chest (a block entity) in the same spot -> it stays, no FE is spent
@@ -32,8 +39,8 @@
 #     breaks and the buffer is untouched;
 #  F  a flat buffer does nothing at all.
 #
-# SELFTEST=1 flips A's energy assertion (it must FAIL), proving the scenario
-# can fail.
+# SELFTEST=1 flips I's capacity assertion (and A's, unreachable after it):
+# it must FAIL naming the observed denominator, proving the scenario can fail.
 set -Eeuo pipefail
 export LC_ALL=C
 [ -z "${MG_DEBUG:-}" ] || set -x
@@ -112,6 +119,26 @@ expect_energy() { # expect_energy AMOUNT
     [ -n "$got" ] || fail "the gadget answered no charge at all"
     [ "$got" = "$1" ] || fail "the buffer is $got FE, expected $1"
     echo "  buffer: $got FE"
+}
+# The capacity denominator of the same info line (`<energy>/<capacity> FE`).
+capacity_of() {
+    local line
+    line=$(info)
+    echo "  $line" >&2
+    sed -n 's/.*: [0-9][0-9]*\/\([0-9][0-9]*\) FE.*/\1/p' <<<"$line"
+}
+expect_capacity() { # expect_capacity AMOUNT
+    local got
+    got=$(capacity_of)
+    [ -n "$got" ] || fail "the gadget answered no capacity at all"
+    [ "$got" = "$1" ] || fail "the capacity denominator is $got FE, expected $1"
+    echo "  capacity: $got FE"
+}
+# A mod command's own reply line, parsed out of chat (the upgrade answers).
+reply_of() { # reply_of COMMAND PATTERN
+    say "$1"
+    ctl wait 12 >/dev/null
+    ctl messages 12 | jq -r '.chat[]' | grep -m1 "$2" || true
 }
 # The block name at a position.
 block_name() { ctl block "$1" "$2" "$3" | jq -r '.name // .block // empty'; }
@@ -201,6 +228,40 @@ ctl inventory | jq -e '[.hotbar[] | select(.item == "mininggadgets:mininggadget"
 say "mininggadgets energy 10000"
 ctl wait 12 >/dev/null
 expect_energy 10000
+clear_cobble
+
+echo "== I: a battery upgrade enlarges the buffer (tier 1 = 2000000 FE) =="
+# No-battery control: the denominator is the base 1000000 (Config maxPower).
+expect_capacity 1000000
+battery_reply=$(reply_of "mininggadgets upgrade battery_1" 'Mining Gadget upgrades:')
+echo "  upgrade reply: $battery_reply"
+[ "$battery_reply" = "Mining Gadget upgrades: battery_1, per block 200, range 1 of 1." ] \
+    || fail "the battery_1 reply is '$battery_reply'"
+if [ "$SELFTEST" = 1 ]; then
+    echo "(selftest: asserting the denominator stayed 1000000)"
+    expect_capacity 1000000
+else
+    expect_capacity 2000000
+fi
+say "mininggadgets energy 1500000"
+ctl wait 12 >/dev/null
+expect_energy 1500000
+expect_capacity 2000000
+echo "  1500000 FE (above the base buffer) reads back at the tier-1 capacity"
+# Tiers do not stack: upstream refuses a second battery while one is installed
+# (ModificationTableCommands containsUpgrade base-name guard), and so does the
+# port's duplicate guard. The denominator must not move.
+stack_reply=$(reply_of "mininggadgets upgrade battery_2" 'already has')
+echo "  stacking reply: $stack_reply"
+[ "$stack_reply" = "The gadget already has battery_2." ] \
+    || fail "the battery_2 stacking refusal is '$stack_reply'"
+expect_capacity 2000000
+say "mininggadgets upgrade clear"
+ctl wait 12 >/dev/null
+say "mininggadgets energy 10000"
+ctl wait 12 >/dev/null
+expect_energy 10000
+expect_capacity 1000000
 clear_cobble
 
 echo "== A: one stone block, aimed west face -> air, one drop, 200 FE =="

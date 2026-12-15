@@ -306,7 +306,9 @@ parameters) and the `SizeMode` variants slice 1 never constructs.
 7. **The battery upgrades do not enlarge the buffer.** Upstream stores capacity
    in a second component (`forge_energy_max_energy`) and the bar follows it;
    slice 1 fixes the buffer at 1,000,000 (the base value) and records battery
-   tiers in the upgrade list without effect.
+   tiers in the upgrade list without effect. **Superseded in 0.2.3** — see the
+   battery section below: capacity now derives from the installed tier (the
+   creative fill-on-install behaviour remains unported).
 8. **A container target still opens its screen** (pin gap 2 above); the gadget
    refuses to break block entities, so nothing is lost but the click.
 9. **The blocks and the advancement/loot data** (`modificationtable`,
@@ -788,3 +790,120 @@ install `battery_1` with `ctl chat "/mininggadgets upgrade battery_1"`, then the
 `/mininggadgets info` line shows the tier-1 capacity as the `/MAX FE` denominator
 (not 1000000) and setting energy above 1000000 reads back; the no-battery control
 stays at 1000000; `SELFTEST=1` inverts the expected denominator and must FAIL EXIT:1.
+
+## Battery upgrade capacity (0.2.3, 2026-12-15)
+
+Deviations item 7 is fixed for capacities: the installed battery tier now sets the
+gadget buffer's capacity everywhere the base 1,000,000 was hardcoded. Evidence:
+`ports/_shared/evidence/mininggadgets/batteryupgrade/` (gate log first, then the
+ladder and the in-game legs). Upstream was re-read at tag v1.18.8
+(`37b5fcc8f8615e216944f6ebdd6ba3ff4bfe4481`, clone deleted after the gate log).
+
+### Tier table (upstream cites, defaults)
+
+| Tier | Upgrade name | Item id | Capacity (default) | Upstream source |
+|---|---|---|---:|---|
+| 0 (none) | — | — | 1000000 | `UpgradeBatteryLevels.java:15` = `Config.MININGGADGET_MAXPOWER`, `Config.java:66-67` (maxPower 1000000) |
+| 1 | battery_1 | upgrade_battery_1 | 2000000 | `UpgradeBatteryLevels.java:16` = `UPGRADECOST_BATTERY1`, `Config.java:100-101` (battery1 2000000) |
+| 2 | battery_2 | upgrade_battery_2 | 5000000 | `UpgradeBatteryLevels.java:17` = `UPGRADECOST_BATTERY2`, `Config.java:102-103` (battery2 5000000) |
+| 3 | battery_3 | upgrade_battery_3 | 10000000 | `UpgradeBatteryLevels.java:18` = `UPGRADECOST_BATTERY3`, `Config.java:104-105` (battery3 10000000) |
+| 4 | battery_creative | upgrade_battery_creative | 2147483647 (Integer.MAX_VALUE) | `UpgradeBatteryLevels.java:19` |
+
+Item ids: `Registration.java:92-95`. Names and tiers: `Upgrade.java:44-47` (cost per
+block 0 for every battery). Application semantics: `ModificationTableCommands.java`
+insertButton lines 57-67 call `updatedMaxEnergy(power.getPower())` and set the battery
+tier; lines 35-36 refuse a card whose base name is already installed
+(`UpgradeTools.java:188-190`, base-name match), so exactly one battery tier exists at a
+time and tiers never stack or add. `EnergyStorageItemstack.java:28-35`
+(`updatedMaxEnergy`) replaces the capacity outright and clamps stored energy to the
+new max. Extract (`ModificationTableCommands.java:107-112`) restores tier 0 and the
+base capacity. The tooltip reads stored and max from the capability
+(`MiningGadget.java:157`) and the bar reads the stored/max ratio (line 106).
+
+### What the port does (0.2.3)
+
+- `runtime::capacity(upgrades)` is the pure tier rule (active battery tier; inactive
+  or absent is the base). `runtime::bar_damage_for(energy, capacity)` scales the bar
+  into the item's fixed 1,000,000 damage range; at the base capacity it equals the
+  old `bar_damage`.
+- Every former `MAX_ENERGY` clamp and denominator now derives the capacity from the
+  same stack's upgrades: `energy_of` and `apply_energy` clamps, `Sight::line`
+  denominator, the tooltip denominator, `GadgetEnergy::capacity` (plus insert and
+  extract clamps), the `/mininggadgets energy` clamp and its reply denominator.
+  `set_energy` now answers `(energy, capacity)` to the command reply.
+- Stacking: unchanged refusal. The port's existing base-name duplicate guard in
+  `add_upgrade` refuses `battery_2` while `battery_1` is installed, matching upstream,
+  and `clear` restores the base capacity (reads clamp stored energy to the base, as
+  upstream's `updatedMaxEnergy` min-clamp shows).
+- Scope per tier: the pure capacity rule and all wiring cover tiers 1-4; the in-game
+  proof exercises tier 1, the no-battery control, the stacking refusal and clear.
+  Creative fill-on-install (upstream lines 62-64: a creative battery fills the buffer
+  when inserted) is **not** implemented — recorded as the remaining battery gap.
+  Creative cost-free firing (`cost_per_block` tier 4) predates this slice.
+
+### TDD and ladder
+
+Red first, forwarded (`test-red.log`): the three new battery tests failed (capacity
+tiers, bar scaling, gadget clamp/info) with the 35 baseline tests still passing
+(36 passed, 3 failed under the stub). Green: **39 passed**, 0 failed. Clippy
+`--all-targets --offline -- -D warnings` exit 0 forwarded; fmt `--check` exit 0
+forwarded (one formatting fix in the new test); package build x2 forwarded
+byte-identical; `cargo horizon-mod check` exit 0 (`native-mod`,
+`native-1/7ec3f5b46c2cd06bff377e8080bffef3e7edff19/e59da9094f0c2fdda6c627fe9eff22dec6a906f0`,
+for 26.3); `fits` full-hash `7ec3f5b made for` exit 0; `verify-sdk-package.py` 1/1
+(forwarded and fresh local, tests line 39 passed). Queue at decisions: local slots
+saturated (5/5, 17 waiting at gate time), so every compile step forwarded first.
+Launcher build forwarded EXIT:7 fresh (far-side Nightly not 7ec3f5b); the game was
+built scoped-local with the logged pin-built override
+(`native-7ec3f5b-fd73164c999a`, `Compiling mininggadgets (1 of 1)`, 0.2.3). Forwarded
+e2e attempts for both legs failed fresh at the far-side export build
+(`EXPORT_BUILD_EXIT:7`, EXIT:1) and are kept as `e2e-forwarded.log` and
+`e2e-selftest-forwarded.log` (the latter gained a disclosed recap FAIL line).
+
+### In-game proof (new bytes, phases I then A-H in one run)
+
+Default leg `e2e-pass.log` **PASS + EXIT:0**: no-battery control denominator parsed
+exact `capacity: 1000000 FE`; `ctl chat "/mininggadgets upgrade battery_1"` reply
+parsed exact `Mining Gadget upgrades: battery_1, per block 200, range 1 of 1.`;
+denominator then exact `capacity: 2000000 FE` (not 1000000); energy set to 1500000
+reads back exact (`buffer: 1500000 FE`, denominator still 2000000); stacking attempt
+reply parsed exact `The gadget already has battery_2.` with the denominator unchanged
+at 2000000; `upgrade clear` restores `buffer: 10000 FE` and `capacity: 1000000 FE`.
+Phases A-H then run green unchanged (9800 / chest / bedrock / 8200 with 9 cobblestone
+/ 300 / 0 / cooldown 9800-9800-9600 / command block 10000 and ordinary stone 9800),
+and the unmodded control leg reads `items: none`. SELFTEST leg **FAIL + EXIT:1** at
+phase I: `the capacity denominator is 2000000 FE, expected 1000000`, naming the
+observed tier-1 denominator (the charge line in the same log reads
+`10000/2000000 FE ... upgrades battery_1`). Coverage: battery capacity rows for
+tiers 1-4 are `tested` at unit level for every tier and in game for tier 1 plus the
+control, refusal and clear; creative fill-on-install is `not ported` (recorded
+above); all pre-existing coverage rows stand re-proven by phases A-H.
+
+### Changelog for 0.2.3
+
+Battery upgrades now enlarge the gadget buffer. The capacity follows the installed
+battery tier (tier 1: 2000000 FE, tier 2: 5000000 FE, tier 3: 10000000 FE, creative:
+2147483647 FE; no battery: 1000000 FE), replacing the base buffer rather than adding
+to it, exactly as upstream's `updatedMaxEnergy` does. The info and tooltip
+denominators, the energy capability's capacity and clamps, the energy command's
+clamp and reply, and the charge bar all derive from the installed tier. A second
+battery tier is refused while one is installed, as upstream refuses it. Proved in
+game on the new bytes: tier-1 denominator and a 1500000 FE charge above the base
+buffer read back exact, the refusal and the no-battery control are exact, phases
+A-H and the unmodded control stay green, and SELFTEST fails naming the observed
+denominator. Package: 163 entries, 136759 B, sha256
+568c8b781feadd9d73a0f7d1adba6343353a6173c999707b98e6bb1ae20b2b81.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+Magnet upgrade effect (gap line: deviations item 5, "Magnet (drops go to the
+inventory)"). Gate first whether the pin at 7ec3f5b can intercept block-break drops
+for the firing player (a `block_drops` style surface or a player-authorized break
+result); absent that, close as blocked with the symbol named. Fits the `deep` tier
+(host hook reads). Concrete assertion if expressible: with `magnet` active, firing
+at one stone in survival leaves the ground item count at 0 and the parsed
+`ctl inventory` cobblestone count at +1 for 200 FE (plus magnet's 25 FE per block);
+the inactive control drops the cobblestone on the ground instead; `SELFTEST=1`
+inverts the inventory expectation and must FAIL EXIT:1.
