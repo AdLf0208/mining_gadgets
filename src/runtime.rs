@@ -144,6 +144,13 @@ pub fn active(upgrades: &[UpgradeEntry], name: &str) -> bool {
     find(upgrades, name).is_some_and(|entry| entry.active)
 }
 
+/// Whether broken blocks' drops go straight to the firing player
+/// (`containsActiveUpgradeFromList(upgrades, MAGNET)`), as
+/// `RenderBlockTileEntity` routes them.
+pub fn magnet_active(upgrades: &[UpgradeEntry]) -> bool {
+    active(upgrades, "magnet")
+}
+
 /// The tier of the installed upgrade with this base name, 0 when there is none
 /// (`Upgrade.getTier`; `battery_creative` is tier 4).
 pub fn tier(upgrades: &[UpgradeEntry], name: &str) -> i32 {
@@ -695,6 +702,33 @@ mod tests {
         assert_eq!(capacity(&upgrades(&["battery_2"])), 5_000_000);
         assert_eq!(capacity(&upgrades(&["battery_3"])), 10_000_000);
         assert_eq!(capacity(&upgrades(&["battery_creative"])), i32::MAX);
+    }
+
+    #[test]
+    fn magnet_is_active_only_when_installed_and_left_on() {
+        assert!(!magnet_active(&[]));
+        assert!(magnet_active(&upgrades(&["magnet"])));
+        assert!(!magnet_active(&upgrades(&["silk"])));
+        let off = vec![UpgradeEntry {
+            name: "magnet".to_owned(),
+            active: false,
+        }];
+        assert!(
+            !magnet_active(&off),
+            "a switched-off magnet collects nothing"
+        );
+    }
+
+    #[test]
+    fn magnet_costs_225_a_block_with_the_reserve_scaling() {
+        // Config defaults: baseCost 200 + upgradeMagnet 25.
+        assert_eq!(cost_per_block(&upgrades(&["magnet"])), 225);
+        assert_eq!(reserve(&upgrades(&["magnet"]), 3), 2025);
+        // A creative battery still makes every block free, magnet included.
+        assert_eq!(
+            cost_per_block(&upgrades(&["magnet", "battery_creative"])),
+            0
+        );
     }
 
     #[test]

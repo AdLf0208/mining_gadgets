@@ -832,6 +832,143 @@ fn edit_held(
     .unwrap_or(false)
 }
 
+/// One laser break whose drops a magnet routed away from the ground: the
+/// firing player's stacks and experience, held until the next server tick
+/// gives them (the `block_drops` hook runs inside a level write, which
+/// writes nothing).
+pub(crate) struct PendingMagnet {
+    player: u128,
+    dimension: String,
+    at: [f64; 3],
+    stacks: Vec<ItemStack>,
+    experience: u32,
+}
+
+/// The magnet queue between `block_drops` and the next `server_tick`.
+#[derive(Default)]
+pub(crate) struct MagnetQueue {
+    pending: Vec<PendingMagnet>,
+}
+
+impl MagnetQueue {
+    fn push(&mut self, entry: PendingMagnet) {
+        self.pending.push(entry);
+    }
+
+    fn take_all(&mut self) -> Vec<PendingMagnet> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// The magnet queue between `block_drops` and the next `server_tick`.
+static PENDING_MAGNET: std::sync::LazyLock<std::sync::Mutex<MagnetQueue>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(MagnetQueue::default()));
+
+/// The gadget items' registration keys, remembered at `register` so
+/// `block_drops` can tell a gadget tool from any other stack: the hook's
+/// `LevelHost` answers no item-id reads.
+static GADGET_KEYS: std::sync::OnceLock<Vec<mod_api::ItemKey>> = std::sync::OnceLock::new();
+
+/// Remember the gadget keys `Registrar::item_key` issued.
+pub(crate) fn remember_gadget_keys(keys: Vec<mod_api::ItemKey>) {
+    let _ = GADGET_KEYS.set(keys);
+}
+
+/// `Hooks::block_drops` for a laser break: when the tool is a magnet gadget,
+/// take its drops (and experience) off the ground list into the queue the
+/// next server tick gives the firing player. Anything else — another mod's
+/// break, a hand break, a gadget without the magnet on — keeps vanilla's
+/// drops exactly as built. Returns nothing: the drained list is empty, so
+/// nothing spawns for the routed break.
+pub(crate) fn on_block_drops(event: &mut mod_api::BlockDropsEvent<'_>) {
+    let (Some(breaker), Some(tool)) = (event.breaker, event.tool) else {
+        return;
+    };
+    let Some(keys) = GADGET_KEYS.get() else {
+        return;
+    };
+    if !keys.contains(&tool.item()) {
+        return;
+    }
+    let upgrades = read_upgrades(&custom_data_of(tool));
+    if !crate::runtime::magnet_active(&upgrades) {
+        return;
+    }
+    let drops = std::mem::take(&mut *event.drops);
+    let stacks: Vec<ItemStack> = drops
+        .into_iter()
+        .filter(|drop| drop.stack.count() > 0)
+        .map(|drop| drop.stack)
+        .collect();
+    let experience = event.experience;
+    event.experience = 0;
+    if stacks.is_empty() && experience == 0 {
+        return;
+    }
+    let at = [
+        f64::from(event.pos.x),
+        f64::from(event.pos.y),
+        f64::from(event.pos.z),
+    ];
+    PENDING_MAGNET
+        .lock()
+        .expect("the magnet queue is never poisoned")
+        .push(PendingMagnet {
+            player: breaker,
+            dimension: event.dimension.key().id().to_owned(),
+            at,
+            stacks,
+            experience,
+        });
+}
+
+/// `Hooks::server_tick`: give each routed break's stacks to its firing
+/// player. `give_stack` is `/give` semantics in the engine — matching
+/// stacks fill, then empty slots, and what does not fit is thrown at the
+/// player's feet, which is upstream's `addItem` false → `popResource`
+/// remainder. A player who has left gets the stacks back on the ground
+/// where their break happened.
+pub(crate) fn drain_magnet(host: &mut dyn ServerHost) {
+    let pending = {
+        let mut queue = PENDING_MAGNET
+            .lock()
+            .expect("the magnet queue is never poisoned");
+        queue.take_all()
+    };
+    if pending.is_empty() {
+        return;
+    }
+    let _ = host.transaction(|host, _tx| {
+        for entry in pending {
+            match host.player(entry.player) {
+                Some(player) => {
+                    for stack in entry.stacks {
+                        let _ = player.give_stack(&mut *host, stack);
+                    }
+                    if entry.experience > 0 {
+                        let _ = player.give_experience_points(&mut *host, entry.experience);
+                    }
+                }
+                None => {
+                    if let Some(level) = host.level(&entry.dimension) {
+                        for stack in entry.stacks {
+                            let _ = level.spawn_item(
+                                &mut *host,
+                                entry.at[0],
+                                entry.at[1],
+                                entry.at[2],
+                                stack,
+                                10,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok::<(), Infallible>(())
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -981,6 +1118,36 @@ mod tests {
             data.len(),
             3,
             "exactly the three keys the port keeps, nothing else"
+        );
+    }
+
+    #[test]
+    fn the_magnet_queue_drains_once_in_order() {
+        let mut queue = MagnetQueue::default();
+        assert!(queue.take_all().is_empty(), "an empty queue drains empty");
+        queue.push(PendingMagnet {
+            player: 1,
+            dimension: "minecraft:the_end".to_owned(),
+            at: [0.0, 0.0, 0.0],
+            stacks: Vec::new(),
+            experience: 5,
+        });
+        queue.push(PendingMagnet {
+            player: 2,
+            dimension: "minecraft:the_end".to_owned(),
+            at: [1.0, 2.0, 3.0],
+            stacks: Vec::new(),
+            experience: 7,
+        });
+        let drained = queue.take_all();
+        assert_eq!(drained.len(), 2);
+        assert_eq!(drained[0].player, 1);
+        assert_eq!(drained[0].experience, 5);
+        assert_eq!(drained[1].player, 2);
+        assert_eq!(drained[1].experience, 7);
+        assert!(
+            queue.take_all().is_empty(),
+            "a second drain gives nothing again (no double-give)"
         );
     }
 

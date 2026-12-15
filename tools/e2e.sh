@@ -21,6 +21,11 @@
 # teleported first so the chunks the fills touch are loaded.
 #
 # Default run:
+#  J  magnet drops: inactive, a stone break puts its cobblestone on the ground
+#     (ground 1, inventory 0, 200 FE); with the magnet upgrade installed (reply
+#     parsed exact) the same break puts it in the inventory instead (ground 0,
+#     inventory +1, 225 FE = base 200 + magnet 25). SELFTEST=1 inverts the
+#     inventory expectation and FAILs here naming the observed count.
 #  I  battery capacity: with no battery the info denominator is 1000000; the
 #     battery_1 upgrade (reply parsed exact) raises it to 2000000 (upstream
 #     Config battery1 default, UpgradeBatteryLevels tier 1), 1500000 FE then
@@ -39,8 +44,8 @@
 #     breaks and the buffer is untouched;
 #  F  a flat buffer does nothing at all.
 #
-# SELFTEST=1 flips I's capacity assertion (and A's, unreachable after it):
-# it must FAIL naming the observed denominator, proving the scenario can fail.
+# SELFTEST=1 flips J's inventory assertion (I's and A's are unreachable after
+# it): it must FAIL naming the observed count, proving the scenario can fail.
 set -Eeuo pipefail
 export LC_ALL=C
 [ -z "${MG_DEBUG:-}" ] || set -x
@@ -143,12 +148,15 @@ reply_of() { # reply_of COMMAND PATTERN
 # The block name at a position.
 block_name() { ctl block "$1" "$2" "$3" | jq -r '.name // .block // empty'; }
 # Cobblestone the world holds: on the ground plus in the player's inventory.
+ground_cobble() {
+    ctl entities 16 item \
+        | jq '[.entities[] | select(.kind == "item" and .item.item == "minecraft:cobblestone") | .item.count] | add // 0'
+}
+held_cobble() {
+    ctl inventory | jq -r '.counts["minecraft:cobblestone"] // 0'
+}
 cobble() {
-    local ground held
-    ground=$(ctl entities 16 item \
-        | jq '[.entities[] | select(.kind == "item" and .item.item == "minecraft:cobblestone") | .item.count] | add // 0')
-    held=$(ctl inventory | jq -r '.counts["minecraft:cobblestone"] // 0')
-    echo $((ground + held))
+    echo $(( $(ground_cobble) + $(held_cobble) ))
 }
 clear_cobble() {
     ctl command "clear @s minecraft:cobblestone" >/dev/null 2>&1 || true
@@ -225,6 +233,49 @@ ctl select mininggadgets:mininggadget >/dev/null
 ctl wait 4 >/dev/null
 ctl inventory | jq -e '[.hotbar[] | select(.item == "mininggadgets:mininggadget")] | length >= 1' >/dev/null \
     || fail "the gadget item did not register: $(ctl inventory | jq -c '{hotbar,main}')"
+say "mininggadgets energy 10000"
+ctl wait 12 >/dev/null
+expect_energy 10000
+clear_cobble
+
+echo "== J: magnet drops go to the inventory (225 FE), ground when inactive =="
+# Inactive control: the drop lands on the ground, the inventory stays empty,
+# and the shot pays the plain 200 FE.
+ctl command "execute in minecraft:the_end run setblock $((X0 + 2)) 101 0 minecraft:stone" >/dev/null
+ctl wait 4 >/dev/null
+fire_at $((X0 + 2)) 101 0
+[ "$(block_name $((X0 + 2)) 101 0)" = "minecraft:air" ] || fail "the inactive-control shot broke nothing"
+j_ground=$(ground_cobble); j_held=$(held_cobble)
+[ "$j_ground" = 1 ] || fail "inactive: $j_ground cobblestone on the ground, expected 1"
+[ "$j_held" = 0 ] || fail "inactive: $j_held cobblestone in the inventory, expected 0"
+echo "  inactive: ground cobblestone $j_ground, inventory cobblestone $j_held"
+expect_energy 9800
+# Magnet installed through the command route; its cost already prices the shot.
+magnet_reply=$(reply_of "mininggadgets upgrade magnet" 'Mining Gadget upgrades:')
+echo "  upgrade reply: $magnet_reply"
+[ "$magnet_reply" = "Mining Gadget upgrades: magnet, per block 225, range 1 of 1." ] \
+    || fail "the magnet reply is '$magnet_reply'"
+say "mininggadgets energy 10000"
+ctl wait 12 >/dev/null
+clear_cobble
+ctl command "execute in minecraft:the_end run setblock $((X0 + 2)) 101 0 minecraft:stone" >/dev/null
+ctl wait 4 >/dev/null
+fire_at $((X0 + 2)) 101 0
+[ "$(block_name $((X0 + 2)) 101 0)" = "minecraft:air" ] || fail "the magnet shot broke nothing"
+j_ground=$(ground_cobble); j_held=$(held_cobble)
+[ "$j_ground" = 0 ] || fail "magnet: $j_ground cobblestone on the ground, expected 0"
+if [ "$SELFTEST" = 1 ]; then
+    echo "(selftest: asserting the inventory stayed empty)"
+    j_expect=0
+else
+    j_expect=1
+fi
+[ "$j_held" = "$j_expect" ] || fail "magnet: $j_held cobblestone in the inventory, expected $j_expect"
+echo "  magnet: ground cobblestone $j_ground, inventory cobblestone $j_held"
+expect_energy 9775
+echo "  the magnet shot paid 225 FE (buffer 10000 -> 9775)"
+say "mininggadgets upgrade clear"
+ctl wait 12 >/dev/null
 say "mininggadgets energy 10000"
 ctl wait 12 >/dev/null
 expect_energy 10000

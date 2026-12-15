@@ -298,7 +298,10 @@ parameters) and the `SizeMode` variants slice 1 never constructs.
 5. **Upgrade effects not implemented**: Magnet (drops go to the inventory),
    Freezing, Light Placer, Void Junk. Silk Touch and Fortune **are** honoured
    (the drops are rolled with an enchanted gadget stack). Efficiency only
-   shortens the cooldown, as upstream's does via the dig time.
+   shortens the cooldown, as upstream's does via the dig time. **Magnet
+   superseded in 0.2.4** — see the magnet section below (drops route to the
+   firing player's inventory; freezing, light placer and void junk remain
+   unported here).
 6. **No energy interop beyond the buffer**: the gadget answers
    `Capabilities.Energy.ITEM` and keeps its charge in `custom_data`, so a
    charging block from another port can fill it, but this slice ships no charger
@@ -907,3 +910,140 @@ at one stone in survival leaves the ground item count at 0 and the parsed
 `ctl inventory` cobblestone count at +1 for 200 FE (plus magnet's 25 FE per block);
 the inactive control drops the cobblestone on the ground instead; `SELFTEST=1`
 inverts the inventory expectation and must FAIL EXIT:1.
+
+## Magnet upgrade effect (0.2.4, 2026-12-15)
+
+Deviations item 5 is fixed for the magnet: a laser break with the magnet
+installed routes its drops (and experience) to the firing player instead of
+the ground. Evidence: `ports/_shared/evidence/mininggadgets/magnet/` (gate log
+first). Upstream was re-read at tag v1.18.8 `37b5fcc8f8615e216944f6ebdd6ba3ff4bfe4481`
+(clone deleted after the gate log); the pin surface was measured in the 7ec3f5b
+SDK at the same gate.
+
+### Gate cites and cost derivation
+
+- Identity: `Upgrade.MAGNET("magnet", Registration.MAGNET, …)` at
+  `common/items/upgrade/Upgrade.java:31`; item id `upgrade_magnet` at
+  `setup/Registration.java:80`. Flat upgrade (no tier), already known to the
+  port's command route.
+- Cost, re-derived from source (not assumed): baseCost default 200
+  (`Config.java:68-69`) + upgradeMagnet default 25 (`Config.java:76-77`,
+  "Cost per block for Magnet upgrade"), wired at `Upgrade.java:31`. Total with
+  magnet active: **225 FE per block** — and the port already charged it
+  (`upgrade_cost` magnet 25 at `runtime.rs`, summed by `cost_per_block`); this
+  slice adds the drop routing only. A creative battery still makes it 0.
+- Upstream mechanics: `common/tiles/RenderBlockTileEntity.java:457` builds the
+  drops with `Block.getDrops(..., player, tempTool)`; line 461 computes
+  magnetMode from the gadget's stored upgrades; lines 464-472 give each drop to
+  `player.addItem(drop)` in magnet mode (an `ItemEntityPickupEvent.Pre` can
+  veto pickup) and `Block.popResource` on the ground when not magnet or when
+  `addItem` reports no room; lines 476-484 grant experience to the player in
+  magnet mode instead of popping an orb. Full inventory therefore leaves the
+  remainder on the ground at the block.
+- Pin surfaces (7ec3f5b): `Hooks::block_drops` (`hook:block_drops`, server)
+  receives dimension, pos, state, breaker player UUID, tool stack and a mutable
+  drops list plus experience, before anything spawns — but it runs inside a
+  level write that writes nothing, so the inventory cannot be written there.
+  `Hooks::server_tick` is the deferred drain point (the same pattern
+  `rftoolsutility` uses for its swap queue). `PlayerRef::give_stack` is `/give`
+  semantics in the engine: matching stacks fill, then empty slots, and what
+  does not fit is thrown at the player's feet — upstream's full-inventory
+  remainder behaviour. `PlayerRef::give_experience_points` grants the routed
+  experience at drain. An offline breaker gets the stacks back via
+  `LevelRef::spawn_item` at the recorded position and dimension.
+
+### What the port does (0.2.4)
+
+- `gadget::on_block_drops` (from `Hooks::block_drops`): only when the tool is
+  one of the three gadget items (keys captured at `register`, since the level
+  host answers no item-id reads) **and** its stored upgrades have the magnet
+  active (`runtime::magnet_active`) does the hook take the drops: the stacks
+  and the experience value move into a static pending queue, the event's
+  experience is zeroed so no orb spawns, and the drained list spawns nothing.
+  Every other break (hand breaks, other tools, gadgets without the magnet,
+  level-side breaks with no breaker) returns untouched vanilla drops.
+- `gadget::drain_magnet` (from `Hooks::server_tick`): each queued entry gives
+  its stacks with `give_stack` and its experience with
+  `give_experience_points` to the firing player; a player who has left gets
+  the stacks spawned back at the recorded block position. The queue drains
+  once, in order (unit-tested).
+- Route timing is the recorded deviation: drops arrive within a tick of the
+  break instead of instantly, and an overflow remainder is thrown at the
+  player's feet (`/give` semantics) instead of at the block. Upstream's
+  pickup-event veto has no pin counterpart used here. Silk/fortune drop
+  shaping (gap 7) and creative fill-on-install (battery section) are
+  unchanged: this slice routes whatever drops the authorized break built.
+
+### TDD and ladder
+
+Red first, forwarded (`test-red.log`): 40 passed, 2 failed — the new
+`magnet_active` rule and the queue drain failed under stubs, the 39 baseline
+tests (including the battery A-I pins and the pre-existing magnet cost)
+intact; the cost pin test passed already because the 225 FE price predates
+this slice. Green: **42 passed**, 0 failed. One clippy unit-arg error in the
+first drain draft was fixed to block form; clippy `--all-targets --offline
+-- -D warnings` exit 0 forwarded; fmt `--check` exit 0 forwarded. Package
+build x2 forwarded byte-identical; `cargo horizon-mod check` exit 0
+(`native-mod`, `native-1/7ec3f5b…/e59da909…`, for 26.3); `fits` full-hash
+`7ec3f5b made for` exit 0; `verify-sdk-package.py` 1/1 forwarded and fresh
+local (tests line 42 passed after the final top-level log refresh). Queue at
+decisions: local slots saturated (5/5, 15 waiting at gate), so every compile
+step forwarded first. Launcher build forwarded EXIT:7 fresh (far-side Nightly
+not 7ec3f5b); the game was built scoped-local with the logged pin-built
+override (`native-7ec3f5b-35eb23f71a0a`, `Compiling mininggadgets (1 of 1)`,
+0.2.4) — per the brief's proven pattern, noting AGENTS.md moved the released
+launcher to 0.2.110 (calls-tolerant) mid-slice. Forwarded e2e attempts for
+both legs failed fresh at the far-side export build and are kept as
+`e2e-forwarded.log` and `e2e-selftest-forwarded.log` (the latter gained a
+disclosed recap FAIL line). Tier G skipped: this brief lists GitHub read-only
+and names no workflow.
+
+### In-game proof (new bytes, phase J then I and A-H in one run)
+
+Default leg `e2e-pass.log` **PASS + EXIT:0**: inactive control — stone breaks,
+parsed ground cobblestone **1**, parsed inventory cobblestone **0**, buffer
+10000 to 9800 (delta 200 exact). Magnet installed through the command route,
+reply parsed exact `Mining Gadget upgrades: magnet, per block 225, range 1 of
+1.`; the same stone break then reads ground cobblestone **0**, inventory
+cobblestone **+1**, buffer 10000 to **9775** (delta 225 exact, quoted in the
+log). Clear restores the base price for the following phases. Battery phase I
+(denominator 1000000 control, battery_1 reply, 2000000 denominator, 1500000
+reads back, stacking refusal, clear), phases A-H (9800; chest; bedrock; 8200
+with 9 cobblestone; 300; 0; cooldown; command block) and the unmodded control
+(`items: none`) all stay green in the same run. SELFTEST leg **FAIL + EXIT:1**
+at phase J: `magnet: 1 cobblestone in the inventory, expected 0`, naming the
+observed count. Coverage: magnet active routing `tested` (tier-free flat
+upgrade), inactive control `tested`, full-inventory remainder is engine
+`/give` overflow behaviour (unit queue edge + the documented give_stack
+semantics; not driven to a full inventory in game), freezing, light placer
+and void junk remain `not ported` per the deviations list.
+
+### Changelog for 0.2.4
+
+The magnet upgrade now collects its drops. With the magnet installed, every
+block the laser breaks gives its drops and experience straight to the firing
+player's inventory (within a tick), at the magnet's own price of 25 FE per
+block on top of the 200 FE base — 225 FE per block in total, which the gadget
+already charged. What does not fit in the inventory is thrown at the player's
+feet, as upstream leaves the remainder on the ground. Without the magnet (or
+with any other tool) drops fall exactly as before. Proved in game: ground 0
+and inventory +1 at 225 FE with the magnet, ground 1 and inventory unchanged
+at 200 FE without it, SELFTEST failing on the observed inventory count, and
+the battery and laser phases unchanged. Package: 163 entries, 140375 B,
+sha256 29c7df8fa5358ea84d607c2bb6f24492061b45a269007ec34ec67d22d7164250.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+Void Junk upgrade effect (gap line: deviations item 5 remainder, "Void Junk").
+The `block_drops` surface this slice proved is the natural home: gate upstream
+`setBlockAllowed` in `RenderBlockTileEntity` (void deletes the drops instead
+of spawning them) and its cost (Config upgradeVoid default 10, so 210 FE per
+block with base). Fits the same `deep` hook shape. Concrete assertion if
+expressible: with `void_junk` active, firing at one stone leaves ground
+cobblestone 0 and inventory cobblestone 0 at 210 FE (block still breaks);
+the inactive control drops on the ground at 200 FE; magnet+void precedence
+follows upstream's stored-upgrade order and is stated at the gate;
+`SELFTEST=1` inverts the ground expectation and must FAIL EXIT:1 naming the
+observed count.

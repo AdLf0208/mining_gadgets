@@ -18,10 +18,10 @@ mod gadget;
 pub mod runtime;
 
 use mod_api::{
-    self, ClientHost, Command, CommandArgumentValue, CommandSource, ComponentTypesEvent, Flow,
-    Hooks, HostSide, InteractionResult, ItemPart, RegisterCommandsEvent, Registrar,
-    RegistrationContext, RightClickBlockEvent, RunModCommandEvent, ServerHost, Text, TooltipEvent,
-    UseItemEvent,
+    self, BlockDropsEvent, ClientHost, Command, CommandArgumentValue, CommandSource,
+    ComponentTypesEvent, Flow, Hooks, HostSide, InteractionResult, ItemPart, LevelHost,
+    RegisterCommandsEvent, Registrar, RegistrationContext, RightClickBlockEvent,
+    RunModCommandEvent, ServerHost, ServerTickEvent, Text, TooltipEvent, UseItemEvent,
 };
 
 #[derive(Default)]
@@ -36,12 +36,17 @@ impl Hooks for Mod {
     /// every item the game asked about; a declaration is keyed by the item, so a
     /// foreign item cannot be given a buffer by mistake.
     fn register(&self, registrar: &mut dyn Registrar, _context: &RegistrationContext) {
+        let mut keys = Vec::with_capacity(gadget::GADGETS.len());
         for id in gadget::GADGETS {
             // Bind the key first: `item_part(registrar.item_key(..), ..)` is two
             // mutable borrows of the registrar (trap 15).
             let key = registrar.item_key(id);
+            keys.push(key);
             registrar.item_part(key, Gadget);
         }
+        // The magnet route in `block_drops` recognises the gadget tool by key:
+        // that hook's level host answers no item-id reads.
+        gadget::remember_gadget_keys(keys);
         for id in gadget::GADGETS {
             registrar.item_capability(&mod_api::ITEM_ENERGY, id, |_, place| {
                 Some(Box::new(gadget::GadgetEnergy::new(place.clone())))
@@ -60,6 +65,19 @@ impl Hooks for Mod {
     /// click is consumed before the block's own use.
     fn right_click_block(&self, host: HostSide<'_>, event: &mut RightClickBlockEvent<'_>) -> Flow {
         gadget::right_click(host, event)
+    }
+
+    /// A magnet gadget's broken blocks route their drops to the firing player
+    /// (queued here, given on the next server tick: this hook runs inside a
+    /// level write and writes nothing).
+    fn block_drops(&self, _level: &dyn LevelHost, event: &mut BlockDropsEvent<'_>) -> Flow {
+        gadget::on_block_drops(event);
+        Flow::Continue
+    }
+
+    /// Give the magnet-routed drops queued by `block_drops` to their players.
+    fn server_tick(&self, host: &mut dyn ServerHost, _event: &mut ServerTickEvent<'_>) {
+        gadget::drain_magnet(host);
     }
 
     /// `/mininggadgets info|energy|range|upgrade`: the harness controls the in-game
