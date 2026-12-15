@@ -1000,12 +1000,16 @@ pub(crate) fn add_upgrade(
     let mut upgrades = read_upgrades(&data);
     if name == "clear" {
         upgrades.clear();
-    } else if crate::runtime::find(&upgrades, name).is_some() {
-        return Err(format!("The gadget already has {name}."));
-    } else if !crate::runtime::known_upgrade(name) {
-        return Err(format!("{name} is not an upgrade."));
     } else {
-        upgrades.push(UpgradeEntry::new(name));
+        // The table's insert rules (duplicate/unknown, silk/fortune cancel):
+        // this harness command writes the same list the table would.
+        upgrades =
+            crate::runtime::apply_insert(&upgrades, name).map_err(|refusal| match refusal {
+                crate::runtime::InsertRefusal::Duplicate => {
+                    format!("The gadget already has {name}.")
+                }
+                crate::runtime::InsertRefusal::Unknown => format!("{name} is not an upgrade."),
+            })?;
     }
     // The chosen range never exceeds what the new size allows.
     let range = clamp_range(read_range(&data).min(max_range(&upgrades)));
@@ -1018,6 +1022,89 @@ pub(crate) fn add_upgrade(
         upgrades_summary(&upgrades),
         cost_per_block(&upgrades),
         max_range(&upgrades)
+    ))
+}
+
+/// Consume one `card_id` stack from the player's inventory (the table
+/// insert's card), shrinking or clearing its slot. False when uncarried.
+fn consume_card(host: &mut dyn ServerHost, player: PlayerRef, card_id: &str) -> bool {
+    let Some(slots) = player.inventory_slots(&*host) else {
+        return false;
+    };
+    for (slot, stack) in slots {
+        if stack.item().id(&*host) != card_id {
+            continue;
+        }
+        let rest = if stack.count() <= 1 {
+            None
+        } else {
+            let mut smaller = stack;
+            if smaller.set_count(smaller.count() - 1).is_err() {
+                return false;
+            }
+            Some(smaller)
+        };
+        return player.set_inventory_slot(host, slot, rest).is_ok();
+    }
+    false
+}
+
+/// `/mininggadgets table insert <name>`: the Modification Table insert
+/// route — consume the named upgrade card from the player's inventory and
+/// install it on the held gadget under the table's insert rules.
+pub(crate) fn table_insert(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    name: &str,
+) -> Result<String, String> {
+    let stack =
+        held_gadget(host, player).ok_or_else(|| "Hold a Mining Gadget first.".to_owned())?;
+    let data = custom_data_of(&stack);
+    let upgrades = read_upgrades(&data);
+    let next = crate::runtime::apply_insert(&upgrades, name).map_err(|refusal| match refusal {
+        crate::runtime::InsertRefusal::Duplicate => format!("The gadget already has {name}."),
+        crate::runtime::InsertRefusal::Unknown => format!("{name} is not an upgrade."),
+    })?;
+    let card_id = format!("mininggadgets:upgrade_{name}");
+    if !consume_card(host, player, &card_id) {
+        return Err(format!("You are not carrying upgrade_{name}."));
+    }
+    let range = clamp_range(read_range(&data).min(max_range(&next)));
+    edit_held(host, player, |data| {
+        write_upgrades(data, &next);
+        write_range(data, range);
+    });
+    Ok(format!(
+        "Modification Table: installed {name} from your inventory."
+    ))
+}
+
+/// `/mininggadgets table extract <name>`: the table extract route — remove
+/// the named upgrade from the held gadget and give its card back (thrown
+/// at the player's feet when the inventory cannot take it, as upstream's
+/// add-or-drop does).
+pub(crate) fn table_extract(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    name: &str,
+) -> Result<String, String> {
+    let stack =
+        held_gadget(host, player).ok_or_else(|| "Hold a Mining Gadget first.".to_owned())?;
+    let data = custom_data_of(&stack);
+    let upgrades = read_upgrades(&data);
+    let next = crate::runtime::apply_extract(&upgrades, name)
+        .map_err(|_| format!("The gadget does not have {name}."))?;
+    let range = clamp_range(read_range(&data).min(max_range(&next)));
+    edit_held(host, player, |data| {
+        write_upgrades(data, &next);
+        write_range(data, range);
+    });
+    let card_id = format!("mininggadgets:upgrade_{name}");
+    if let Some(key) = resolve_item_key(host, &card_id) {
+        let _ = player.give_stack(host, mod_api::ItemStack::of(key));
+    }
+    Ok(format!(
+        "Modification Table: extracted {name} to your inventory."
     ))
 }
 
@@ -1199,27 +1286,27 @@ static FILTER_WANTED: std::sync::LazyLock<std::sync::Mutex<Vec<String>>> =
 
 /// Resolve a filter item id to its key through the server host, caching it
 /// for the level host's later reads. False when the id names no item.
-pub(crate) fn resolve_filter_id(host: &mut dyn ServerHost, id: &str) -> bool {
-    if FILTER_KEYS
+/// Resolve an item id to its key through the server host, caching it for
+/// later host-free reads (`Filter` matcher and table card gives).
+pub(crate) fn resolve_item_key(host: &mut dyn ServerHost, id: &str) -> Option<mod_api::ItemKey> {
+    if let Some(key) = FILTER_KEYS
         .lock()
         .expect("the filter key cache is never poisoned")
-        .contains_key(id)
+        .get(id)
     {
-        return true;
+        return Some(*key);
     }
-    let Ok(identifier) = mod_api::Identifier::parse(id) else {
-        return false;
-    };
-    match host.item_key(&identifier) {
-        Some(key) => {
-            FILTER_KEYS
-                .lock()
-                .expect("the filter key cache is never poisoned")
-                .insert(id.to_owned(), key);
-            true
-        }
-        None => false,
-    }
+    let identifier = mod_api::Identifier::parse(id).ok()?;
+    let key = host.item_key(&identifier)?;
+    FILTER_KEYS
+        .lock()
+        .expect("the filter key cache is never poisoned")
+        .insert(id.to_owned(), key);
+    Some(key)
+}
+
+pub(crate) fn resolve_filter_id(host: &mut dyn ServerHost, id: &str) -> bool {
+    resolve_item_key(host, id).is_some()
 }
 
 /// `Hooks::block_drops` for a laser break. Void is the outer gate: with

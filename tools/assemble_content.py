@@ -163,18 +163,32 @@ def main() -> None:
         (CONTENT / lang).parent.mkdir(parents=True, exist_ok=True)
         (CONTENT / lang).write_bytes(read(lang))
 
-        # 4. Recipes: the three gadgets and every upgrade card except the
-        #    modification table (that block is not in this slice).
+        # 4. Recipes: the three gadgets, every upgrade card, and (since 0.2.8)
+        #    the modification table block.
         for path in sorted(names):
             if not path.startswith(f"data/{MOD}/recipe/") or path.endswith("/"):
                 continue
             name = Path(path).stem
-            if name == "modificationtable":
-                continue
-            if name not in {*GADGETS, *UPGRADES}:
+            if name not in {*GADGETS, *UPGRADES, "modificationtable"}:
                 raise SystemExit(f"unexpected recipe {name}")
             recipe = upgrade_recipe(json.loads(read(path)))
             write_json(CONTENT / f"data/{MOD}/recipe/{name}.json", recipe)
+
+        # 4b. The modification table's block assets, straight from the jar
+        #     (blockstate, models and block textures; the declaration and
+        #     loot table are written in section 8).
+        for asset in [
+            f"assets/{MOD}/models/block/modificationtable.json",
+            f"assets/{MOD}/models/item/modificationtable.json",
+        ]:
+            if asset not in names:
+                raise SystemExit(f"the jar has no {asset}")
+            (CONTENT / asset).parent.mkdir(parents=True, exist_ok=True)
+            (CONTENT / asset).write_bytes(read(asset))
+        for texture in sorted(names):
+            if texture.startswith(f"assets/{MOD}/textures/block/modificationtable") and texture.endswith(".png"):
+                (CONTENT / texture).parent.mkdir(parents=True, exist_ok=True)
+                (CONTENT / texture).write_bytes(read(texture))
 
     # 5. What the content declares: the items, their components, the tab.
     for name in GADGETS:
@@ -234,6 +248,7 @@ def main() -> None:
                 *[f"{MOD}:{name}" for name in GADGETS],
                 *[f"{MOD}:{name}" for name in UPGRADES],
                 f"{MOD}:minerslight",
+                f"{MOD}:modificationtable",
             ],
         },
     )
@@ -268,6 +283,70 @@ def main() -> None:
     write_json(
         CONTENT / f"assets/{MOD}/models/item/minerslight.json",
         {"parent": "minecraft:block/light_14"},
+    )
+
+    # 8. The modification table declaration and loot (0.2.8): declared from
+    #    the lever template (facing + placement-facing behaviour, no block
+    #    entity - the subset lands no menu yet) with a full-cube shape per
+    #    facing; upstream strength(2.0f) is hardness 2.0 / resistance 6.0.
+    write_json(
+        CONTENT / f"data/{MOD}/horizon/block/modificationtable.json",
+        {
+            "template": "minecraft:lever",
+            "properties": {
+                "hardness": 2.0,
+                "explosion_resistance": 6.0,
+            },
+            "default_state": {"facing": "north"},
+            "shapes": {
+                "property": "facing",
+                "values": {
+                    direction: [[0, 0, 0, 1, 1, 1]]
+                    for direction in ("north", "south", "east", "west")
+                },
+            },
+            "item": True,
+        },
+    )
+    write_json(
+        CONTENT / f"assets/{MOD}/items/modificationtable.json",
+        {"model": {"type": "minecraft:model", "model": f"{MOD}:item/modificationtable"}},
+    )
+    # The jar's blockstate only keys `facing`, but the lever template's
+    # states also carry `face` and `powered` - uncovered tuples refuse the
+    # content root ("unknown property value tuple", met in game). Generate
+    # every tuple, rotating the model by facing as the jar's variants do.
+    table_variants = {}
+    for face in ("floor", "ceiling", "wall"):
+        for facing, y in (
+            ("north", None),
+            ("east", 90),
+            ("south", 180),
+            ("west", 270),
+        ):
+            for powered in ("false", "true"):
+                variant = {"model": f"{MOD}:block/modificationtable"}
+                if y is not None:
+                    variant["y"] = y
+                table_variants[f"face={face},facing={facing},powered={powered}"] = variant
+    write_json(
+        CONTENT / f"assets/{MOD}/blockstates/modificationtable.json",
+        {"variants": table_variants},
+    )
+    write_json(
+        CONTENT / f"data/{MOD}/loot_table/blocks/modificationtable.json",
+        {
+            "type": "minecraft:block",
+            "pools": [
+                {
+                    "bonus_rolls": 0.0,
+                    "condition": {"type": "minecraft:survives_explosion"},
+                    "entries": [{"type": "minecraft:item", "name": f"{MOD}:modificationtable"}],
+                    "rolls": 1.0,
+                }
+            ],
+            "random_sequence": f"{MOD}:blocks/modificationtable",
+        },
     )
 
     carried = sum(

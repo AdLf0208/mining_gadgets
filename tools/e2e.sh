@@ -21,6 +21,12 @@
 # teleported first so the chunks the fills touch are loaded.
 #
 # Default run:
+#  N  modification table (command-backed subset, no menu lands yet): the
+#     placed block reads mininggadgets:modificationtable; table insert
+#     consumes the magnet card from the inventory and installs it (info
+#     readback), extract returns the card, the plain upgrade command writes
+#     the same list, silk switches fortune off on table insert, and breaking
+#     the table drops its own item. SELFTEST=1 inverts the extract count.
 #  M  light placer: in a dark pocket, the inactive shot leaves the air cell
 #     in front of the aimed stone air (200 FE); with light_placer installed
 #     the same shot breaks the stone and places mininggadgets:minerslight
@@ -64,8 +70,8 @@
 #     breaks and the buffer is untouched;
 #  F  a flat buffer does nothing at all.
 #
-# SELFTEST=1 flips M's minerslight assertion (L's, K's, J's, I's and A's
-# are unreachable after it): it must FAIL naming the observed block.
+# SELFTEST=1 flips N's extract-count assertion (M's, L's, K's, J's, I's and
+# A's are unreachable after it): it must FAIL naming the observed count.
 set -Eeuo pipefail
 export LC_ALL=C
 [ -z "${MG_DEBUG:-}" ] || set -x
@@ -175,6 +181,13 @@ ground_cobble() {
 held_cobble() {
     ctl inventory | jq -r '.counts["minecraft:cobblestone"] // 0'
 }
+card_count() { # card_count ITEM_ID
+    ctl inventory | jq -r --arg id "$1" '.counts[$id] // 0'
+}
+ground_item() { # ground_item ITEM_ID
+    ctl entities 16 item \
+        | jq --arg id "$1" '[.entities[] | select(.kind == "item" and .item.item == $id) | .item.count] | add // 0'
+}
 cobble() {
     echo $(( $(ground_cobble) + $(held_cobble) ))
 }
@@ -267,6 +280,103 @@ say "mininggadgets energy 10000"
 ctl wait 12 >/dev/null
 expect_energy 10000
 clear_cobble
+
+echo "== N: modification table block + insert/extract fallback =="
+ctl command "execute in minecraft:the_end run setblock $((X0 + 2)) 101 3 minecraft:stone" >/dev/null
+ctl command "execute in minecraft:the_end run setblock $((X0 + 2)) 101 3 mininggadgets:modificationtable" >/dev/null
+ctl wait 4 >/dev/null
+n_table=$(block_name $((X0 + 2)) 101 3)
+[ "$n_table" = "mininggadgets:modificationtable" ] \
+    || fail "the placed table block is '$n_table', expected mininggadgets:modificationtable"
+echo "  placed: $n_table"
+ctl give mininggadgets:upgrade_magnet 1 >/dev/null
+ctl wait 6 >/dev/null
+[ "$(card_count mininggadgets:upgrade_magnet)" = 1 ] || fail "the magnet card did not reach the inventory"
+n_reply=$(reply_of "mininggadgets table insert magnet" 'Modification Table:')
+echo "  table insert reply: $n_reply"
+[ "$n_reply" = "Modification Table: installed magnet from your inventory." ] \
+    || fail "the table insert reply is '$n_reply'"
+[ "$(card_count mininggadgets:upgrade_magnet)" = 0 ] || fail "table insert did not consume the magnet card"
+n_info=$(info)
+echo "  $n_info"
+case "$n_info" in
+    *"225, range 1 of 1, upgrades magnet,"*) ;;
+    *) fail "the info line after table insert is '$n_info'" ;;
+esac
+n_reply=$(reply_of "mininggadgets table extract magnet" 'Modification Table:')
+echo "  table extract reply: $n_reply"
+[ "$n_reply" = "Modification Table: extracted magnet to your inventory." ] \
+    || fail "the table extract reply is '$n_reply'"
+n_card=$(card_count mininggadgets:upgrade_magnet)
+if [ "$SELFTEST" = 1 ]; then
+    echo "(selftest: asserting the extracted card stayed out of the inventory)"
+    n_expect_card=0
+else
+    n_expect_card=1
+fi
+[ "$n_card" = "$n_expect_card" ] \
+    || fail "table extract: $n_card upgrade_magnet in the inventory, expected $n_expect_card"
+n_info=$(info)
+case "$n_info" in
+    *"upgrades empty"*) ;;
+    *) fail "the info line after table extract is '$n_info'" ;;
+esac
+echo "  after extract: card count $n_card, upgrades empty"
+# The plain upgrade command writes the same list the table route does.
+say "mininggadgets upgrade magnet"
+ctl wait 12 >/dev/null
+n_info=$(info)
+case "$n_info" in
+    *"upgrades magnet,"*) ;;
+    *) fail "the info line after the upgrade command is '$n_info'" ;;
+esac
+echo "  upgrade command readback: $n_info"
+n_reply=$(reply_of "mininggadgets table extract magnet" 'Modification Table:')
+[ "$n_reply" = "Modification Table: extracted magnet to your inventory." ] \
+    || fail "the second table extract reply is '$n_reply'"
+[ "$(card_count mininggadgets:upgrade_magnet)" = 2 ] \
+    || fail "the second extract left $(card_count mininggadgets:upgrade_magnet) magnet cards, expected 2"
+# Silk switches fortune off when inserted through the table route.
+ctl give mininggadgets:upgrade_fortune_1 1 >/dev/null
+ctl give mininggadgets:upgrade_silk 1 >/dev/null
+ctl wait 6 >/dev/null
+n_reply=$(reply_of "mininggadgets table insert fortune_1" 'Modification Table:')
+[ "$n_reply" = "Modification Table: installed fortune_1 from your inventory." ] \
+    || fail "the fortune insert reply is '$n_reply'"
+n_reply=$(reply_of "mininggadgets table insert silk" 'Modification Table:')
+[ "$n_reply" = "Modification Table: installed silk from your inventory." ] \
+    || fail "the silk insert reply is '$n_reply'"
+n_info=$(info)
+echo "  $n_info"
+case "$n_info" in
+    *"per block 230, range 1 of 1, upgrades fortune_1, silk (off)"*) ;;
+    *) fail "the silk/fortune info line is '$n_info'" ;;
+esac
+say "mininggadgets upgrade clear"
+ctl wait 12 >/dev/null
+ctl command "clear @s mininggadgets:upgrade_magnet" >/dev/null 2>&1 || true
+ctl command "clear @s mininggadgets:upgrade_fortune_1" >/dev/null 2>&1 || true
+ctl command "clear @s mininggadgets:upgrade_silk" >/dev/null 2>&1 || true
+ctl wait 4 >/dev/null
+# Breaking the table drops its own item (loot table), mined for 200 FE.
+say "mininggadgets energy 10000"
+ctl wait 12 >/dev/null
+fire_at_fast $((X0 + 2)) 101 3
+ctl command "execute in minecraft:the_end run tp @s $((X0 - 10)).5 101 0.5" >/dev/null
+ctl wait 6 >/dev/null
+n_ground=$(ground_item mininggadgets:modificationtable)
+n_cell=$(block_name $((X0 + 2)) 101 3)
+ctl command "execute in minecraft:the_end run tp @s $X0.5 101 0.5" >/dev/null
+ctl wait 10 >/dev/null
+[ "$n_cell" = "minecraft:air" ] || fail "the broken table cell is '$n_cell', expected minecraft:air"
+[ "$n_ground" = 1 ] || fail "the table drop on the ground is $n_ground, expected 1"
+echo "  table broken: cell $n_cell, ground modificationtable $n_ground"
+expect_energy 9800
+clear_cobble
+ctl command "clear @s mininggadgets:modificationtable" >/dev/null 2>&1 || true
+say "mininggadgets energy 10000"
+ctl wait 12 >/dev/null
+expect_energy 10000
 
 echo "== M: light placer places minerslight in dim air (100 FE) =="
 # A sealed pocket (brightness 0) inside the arena floor: the light cell is

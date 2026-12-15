@@ -289,12 +289,15 @@ parameters) and the `SizeMode` variants slice 1 never constructs.
 3. **No client half at all**: no beam, no laser sound loop, no particles, no
    first-person model animation, no settings screen (`MiningSettingScreen`) and
    no filter screen.
-4. **No Modification Table** (`modificationtable` block, its menu, the ghost
-   filter inventory), so upgrades cannot be installed by gameplay; the
+4. **No Modification Table menu** (`modificationtable` block now registered
+   in 0.2.8, but its menu/screen and ghost filter inventory are not ported —
+   see the modification table section below), so upgrades cannot be
+   installed through a GUI in this port yet; the
    `/mininggadgets upgrade <name>` command is a **harness control** that writes
    the same `mininggadgets:upgrades` list the table would (precedent:
-   `/powah set`, `/quarryplus area`). `/mininggadgets energy` and `range` are the
-   same kind of control.
+   `/powah set`, `/quarryplus area`), and `/mininggadgets table insert` /
+   `extract` carry the table's own insert/extract semantics. `/mininggadgets
+   energy` and `range` are the same kind of control.
 5. **Upgrade effects not implemented**: Magnet (drops go to the inventory),
    Freezing, Light Placer, Void Junk. Silk Touch and Fortune **are** honoured
    (the drops are rolled with an enchanted gadget stack). Efficiency only
@@ -1512,3 +1515,154 @@ read back parsed from `/mininggadgets info`; extracting returns the card
 to the player's inventory; `SELFTEST=1` inverts the inventory expectation
 and must FAIL EXIT:1. State explicitly whether the full menu/screen is in
 scope or the command-backed component is the landed subset.
+
+## Modification Table (command-backed subset, 0.2.8, 2026-12-15)
+
+Scope verdict from the gate: the full menu/screen is **deferred** (surfaces
+all present — BE item-handler binding, `MenusRegistrar`/`MenuPart`,
+`PlayerRef::open_menu(BlockEntityRef)`, menu_clicked/menu_button/
+menu_quick_move hooks — but a machines+client build of its own, and no
+faked screen is claimed). Landed instead: the registered table block plus
+faithful insert/extract semantics through `/mininggadgets table insert`
+and `table extract`, the stated fallback route. Evidence:
+`ports/_shared/evidence/mininggadgets/modtable/` (gate log first, including
+the two content-crash iterations). Upstream was re-read at tag v1.18.8
+`37b5fcc8f8615e216944f6ebdd6ba3ff4bfe4481` (clone deleted after the gate log).
+
+### Gate cites
+
+Block/BE/container: `ModificationTable.java:30-70` (HorizontalDirectional,
+strength 2.0, EntityBlock, useWithoutItem opens BE menu, onRemove drops
+contents); BE handler 2 slots with slot 0 gadget-only
+(`ModificationTableTileEntity.java:23`, `ModificationTableHandler.java:17-20`);
+container exposes slot 0 + player inventory
+(`ModificationTableContainer.java:57-62`), shift-clicking a card calls
+`insertButton` and shrinks it (`:127-136`); screen insert/extract go
+through `PacketInsertUpgrade`/`PacketExtractUpgrade` to the same commands.
+Insert semantics (`ModificationTableCommands.java:19-73`, battery-gate
+cites stand): empty/duplicate refused, range/size side-effects (derived
+in the port from the list), silk/fortune mutual-disable of the **new**
+card (`:51-52`), battery capacity/tier writes (derived; creative fill
+remains its own gap). Extract (`:75-114`): exact-name removal, card back
+to inventory or dropped, derived resets. Upgrades component:
+`upgrade_data` list of {name, active} — the port's existing list form.
+
+### What landed (0.2.8)
+
+- Block: `mininggadgets:modificationtable` declared from the lever
+  template (facing placement behaviour, no BE), full-cube shapes per
+  facing, hardness 2.0 / resistance 6.0 (upstream strength(2.0f)), jar
+  blockstate/model/textures carried by the assemble script (section 4b/8)
+  with a generated 24-variant blockstate covering every lever tuple
+  (the jar's facing-only variants refuse the content root — met in game,
+  fixed), loot table dropping its own item, recipe carried.
+- Pure rules: `runtime::apply_insert` (append active; duplicate by base
+  name and unknown refused; silk/fortune presence disables the **new**
+  card) and `apply_extract` (exact-name removal). The existing
+  `/mininggadgets upgrade` command now shares `apply_insert`, so the
+  silk/fortune rule applies there too (alignment fix, recorded).
+- Commands: `table insert <name>` consumes one `upgrade_<name>` card from
+  the player's inventory (any slot) and installs it on the held gadget;
+  `table extract <name>` removes it and gives the card back via
+  `give_stack` (overflow thrown, as upstream's add-or-drop). Replies and
+  refusals are exact-pinned in game. No menu, no screen: using the block
+  does nothing in this subset (lever template toggles its powered state —
+  cosmetic deviation), and no GUI is claimed anywhere.
+
+### TDD and ladder
+
+Red first, forwarded (`test-red.log`): 57 passed, 4 failed (insert append,
+duplicate/unknown, silk/fortune both directions + presence-based,
+exact-name extract under stubs). Green: **61 passed**. Clippy exit 0
+forwarded (one unused-Result fix in the card consume); fmt `--check`
+exit 0 forwarded. Package build x2 forwarded byte-identical per byte-set
+(three sets across the blockstate fixes; final: 155419 B
+`9b7998ea…e64`); `cargo horizon-mod check` exit 0 (179 entries); `fits`
+`7ec3f5b made for` exit 0; `verify-sdk-package.py` 1/1 forwarded and fresh
+local (tests line 61). Queue at decisions: local slots saturated (5/5,
+10-17 waiting), so every compile step forwarded first. Placement
+correction honoured mid-slice (orchestrator): after the local build
+waiter was terminated, remaining legs were re-issued **forwarded** —
+forwarded released build compiled the mod far-side (twice stopped only by
+the shared-instance built-tag race with concurrent
+disenchanting_table/xnet builds, both logged), and forwarded e2e legs ran
+in game far-side until the loot-leg assert exposed a stale ensure-export
+cache (manifest unchanged by the loot fix); local legs then ran on final
+bytes after fresh forwarded failures of the exact legs, as licensed.
+Launcher binary per leg (released 0.2.110 primary, per repin): game
+build — forwarded released EXIT:10 on the SDK-channel gap at first
+attempt (before the sync_pins convergence), then forwarded compile
+successes stopped by the tag race; local released build EXIT:0 for the
+acceptance legs (`native-7ec3f5b-a4a5f02d50e7`, final bytes), **no
+pin-built override used anywhere**. E2E legs: forwarded attempts ran
+in game far-side (PASS-leg asserts green through the silk/fortune leg
+before the stale-cache loot assert; SELFTEST forwarded FAIL exact at the
+extract count); local legs on final bytes. Tier G skipped (brief lists
+GitHub read-only; leased/forwarded legs are the acceptance path).
+
+### In-game proof (new bytes, phases N then M, L, K, J, I, A-H in one run)
+
+Default leg `e2e-pass.log` **PASS + EXIT:0**: placed block reads
+`mininggadgets:modificationtable` exact; table insert reply exact
+`Modification Table: installed magnet from your inventory.` with the card
+consumed (inventory count 1 → 0) and info line reading per-block 225 with
+`upgrades magnet,`; table extract reply exact `Modification Table:
+extracted magnet to your inventory.` with the card back (count 1) and
+`upgrades empty`; the plain upgrade command writes the same list
+(readback `upgrades magnet,`), and a second table extract returns a
+second card (count 2); silk/fortune leg reads per-block 230 with
+`upgrades fortune_1, silk (off)` (new silk card disabled, fortune stays
+on — upstream's rule, quoted from the real info line); breaking the table
+leaves the cell `minecraft:air` and exactly one
+`mininggadgets:modificationtable` on the ground at 200 FE. Light placer
+M, freezing L, filters/void K, magnet J, battery I, phases A-H and the
+unmodded control (`items: none`) all stay green in the same run.
+SELFTEST leg **FAIL + EXIT:1** at phase N: `table extract: 1
+upgrade_magnet in the inventory, expected 0`, naming the observed count.
+No screenshot: no GUI is claimed or rendered by this subset (stated per
+the vision ruling — the claim is command/component behaviour only).
+Coverage: block place/loot `tested`; insert/extract component writes
+`tested` (incl. cross-route equivalence with the upgrade command);
+silk/fortune rule `tested` (unit + in game); menu/screen, BE slot
+persistence and screen buttons `not ported` (next slice below, surfaces
+mapped in the gate log).
+
+### Changelog for 0.2.8
+
+The Modification Table block now exists in the world, and its insert and
+extract actions are real: `/mininggadgets table insert <name>` consumes
+the upgrade card from your inventory and installs it on the held gadget
+under the table's own rules (duplicates refused, silk and fortune switch
+each other off, battery and size effects derived from the installed
+list), and `table extract <name>` removes it again and hands the card
+back. The plain `/mininggadgets upgrade` command now applies the same
+insert rules. Breaking the table drops the table item itself. Proved in
+game: placed block reads exact, magnet card consumed and returned at
+exact counts with the info line reading the same list either route
+writes, silk inserted over fortune reads back switched off at 230 FE,
+the table's own loot drops, SELFTEST failing on the observed card
+count, and every earlier phase unchanged. The table's menu and screen
+are the next slice (command-backed subset for now, stated plainly).
+Package: 179 entries, 155419 B, sha256
+9b7998eaca8982c596711b8dd247c482fbaf0c978614d57a3943ea9e5a172e64.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+Modification Table menu/screen (the deferred half of this slice; gate log
+maps the surfaces: BE item-handler slot 0, `MenusRegistrar`/`MenuPart`,
+`PlayerRef::open_menu(BlockEntityRef)`, menu_clicked/menu_button/
+menu_quick_move hooks, screen part for drawing). Land the BE + menu +
+screen so insert (shift-click card) and extract (screen button) run
+through the same pure `apply_insert`/`apply_extract` rules this slice
+proved via commands, driven in game through the offscreen menu path
+(`ctl menu`/`click-slot`/`click-button`) with a screenshot read-opened in
+the same run per the vision ruling. Concrete assertions: open the table
+menu on the placed block (parsed `ctl menu` slots show the gadget),
+shift-click the magnet card (card consumed, info list gains magnet),
+click extract for magnet (card back in inventory at the exact slot
+count); `SELFTEST=1` inverts the inventory expectation and must FAIL
+EXIT:1. If offscreen menu driving proves impossible at this pin, close
+that leg blocked with the exact symbol from the probe and keep the
+command-backed subset as the landed scope.

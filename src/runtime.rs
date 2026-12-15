@@ -248,6 +248,63 @@ pub fn light_places(brightness: i32, cell_air: bool, energy: i32) -> bool {
     cell_air && brightness <= 7 && energy > LIGHT_COST
 }
 
+/// Why an insert was refused: the base name is already installed, or the
+/// name is not one of the mod's upgrades.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertRefusal {
+    Duplicate,
+    Unknown,
+}
+
+/// Insert one upgrade into the list, as the table's insert does: append it
+/// active, unless its base name is already present or it is unknown. Silk
+/// and fortune cancel each other: inserting either while the other is
+/// present (in any state) installs the new card switched off.
+pub fn apply_insert(
+    upgrades: &[UpgradeEntry],
+    name: &str,
+) -> Result<Vec<UpgradeEntry>, InsertRefusal> {
+    if !known_upgrade(name) {
+        return Err(InsertRefusal::Unknown);
+    }
+    if find(upgrades, name).is_some() {
+        return Err(InsertRefusal::Duplicate);
+    }
+    let conflict = match base_name(name) {
+        "silk" => find(upgrades, "fortune_1").is_some(),
+        "fortune" => find(upgrades, "silk").is_some(),
+        _ => false,
+    };
+    let mut next = upgrades.to_vec();
+    next.push(UpgradeEntry {
+        name: name.to_owned(),
+        active: !conflict,
+    });
+    Ok(next)
+}
+
+/// Why an extract was refused: no entry carries that exact name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtractRefusal {
+    Absent,
+}
+
+/// Remove the entry with this exact upgrade name (the table's extract
+/// matches `getName().equals`, never a tier sibling).
+pub fn apply_extract(
+    upgrades: &[UpgradeEntry],
+    name: &str,
+) -> Result<Vec<UpgradeEntry>, ExtractRefusal> {
+    if !upgrades.iter().any(|entry| entry.name == name) {
+        return Err(ExtractRefusal::Absent);
+    }
+    Ok(upgrades
+        .iter()
+        .filter(|entry| entry.name != name)
+        .cloned()
+        .collect())
+}
+
 /// The route for one break: void is the outer gate (a disallowed break
 /// drops nothing, magnet included), magnet routes inside it.
 pub fn drop_route(void_active: bool, magnet_active: bool, allowed: bool) -> DropRoute {
@@ -1004,6 +1061,95 @@ mod tests {
         // The per-block price is unchanged: light charges per placement.
         assert_eq!(cost_per_block(&upgrades(&["light_placer"])), BASE_COST);
         assert_eq!(cost_per_block(&upgrades(&["light_placer", "magnet"])), 225);
+    }
+
+    #[test]
+    fn insert_appends_the_card_active() {
+        assert_eq!(
+            apply_insert(&[], "magnet"),
+            Ok(vec![UpgradeEntry::new("magnet")])
+        );
+        assert_eq!(
+            apply_insert(&upgrades(&["silk"]), "magnet"),
+            Ok(vec![UpgradeEntry::new("silk"), UpgradeEntry::new("magnet")])
+        );
+    }
+
+    #[test]
+    fn insert_refuses_a_duplicate_base_and_an_unknown_name() {
+        assert_eq!(
+            apply_insert(&upgrades(&["fortune_2"]), "fortune_3"),
+            Err(InsertRefusal::Duplicate)
+        );
+        assert_eq!(
+            apply_insert(&upgrades(&["silk"]), "silk"),
+            Err(InsertRefusal::Duplicate)
+        );
+        assert_eq!(apply_insert(&[], "bogus"), Err(InsertRefusal::Unknown));
+    }
+
+    #[test]
+    fn silk_and_fortune_switch_each_other_off_on_insert() {
+        // Inserting silk with fortune present installs silk switched off.
+        assert_eq!(
+            apply_insert(&upgrades(&["fortune_2"]), "silk"),
+            Ok(vec![
+                UpgradeEntry::new("fortune_2"),
+                UpgradeEntry {
+                    name: "silk".to_owned(),
+                    active: false,
+                },
+            ])
+        );
+        // Inserting fortune with silk present installs fortune switched off
+        // (the existing silk entry is untouched, as upstream leaves it).
+        assert_eq!(
+            apply_insert(&upgrades(&["silk"]), "fortune_1"),
+            Ok(vec![
+                UpgradeEntry::new("silk"),
+                UpgradeEntry {
+                    name: "fortune_1".to_owned(),
+                    active: false,
+                },
+            ])
+        );
+        // Presence-based: even an inactive fortune switches silk off.
+        let off = vec![UpgradeEntry {
+            name: "fortune_1".to_owned(),
+            active: false,
+        }];
+        assert_eq!(
+            apply_insert(&off, "silk"),
+            Ok(vec![
+                UpgradeEntry {
+                    name: "fortune_1".to_owned(),
+                    active: false,
+                },
+                UpgradeEntry {
+                    name: "silk".to_owned(),
+                    active: false,
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn extract_removes_only_the_exact_name() {
+        let installed = upgrades(&["magnet", "silk", "fortune_2"]);
+        assert_eq!(
+            apply_extract(&installed, "silk"),
+            Ok(upgrades(&["magnet", "fortune_2"]))
+        );
+        // A tier sibling does not match (upstream getName().equals).
+        assert_eq!(
+            apply_extract(&installed, "fortune_1"),
+            Err(ExtractRefusal::Absent)
+        );
+        assert_eq!(
+            apply_extract(&installed, "void_junk"),
+            Err(ExtractRefusal::Absent)
+        );
+        assert_eq!(apply_extract(&[], "magnet"), Err(ExtractRefusal::Absent));
     }
 
     #[test]

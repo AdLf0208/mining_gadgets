@@ -108,6 +108,12 @@ impl Hooks for Mod {
         event
             .commands
             .push(Command::op("mininggadgets filter whitelist", 2));
+        event
+            .commands
+            .push(Command::op("mininggadgets table insert <name:word>", 2));
+        event
+            .commands
+            .push(Command::op("mininggadgets table extract <name:word>", 2));
     }
 
     /// The command bodies, in the acting player's own state. The arguments are
@@ -181,7 +187,20 @@ impl Hooks for Mod {
             (["mininggadgets", "filter", "whitelist"], Some(player)) => {
                 gadget::filter_toggle_whitelist(host, player).unwrap_or_else(|refusal| refusal)
             }
+            (["mininggadgets", "table", "insert"], Some(player)) => match word("name") {
+                Some(name) => {
+                    gadget::table_insert(host, player, &name).unwrap_or_else(|refusal| refusal)
+                }
+                None => "Usage: /mininggadgets table insert <name>".to_owned(),
+            },
+            (["mininggadgets", "table", "extract"], Some(player)) => match word("name") {
+                Some(name) => {
+                    gadget::table_extract(host, player, &name).unwrap_or_else(|refusal| refusal)
+                }
+                None => "Usage: /mininggadgets table extract <name>".to_owned(),
+            },
             (["mininggadgets", "filter", ..], None) => "Hold a Mining Gadget first.".to_owned(),
+            (["mininggadgets", "table", ..], None) => "Hold a Mining Gadget first.".to_owned(),
             (["mininggadgets", _], None) => "Hold a Mining Gadget first.".to_owned(),
             _ => return Flow::Continue,
         };
