@@ -175,6 +175,45 @@ pub enum DropRoute {
     Void,
 }
 
+/// FE one frozen neighbour cell costs (`Config.UPGRADECOST_FREEZE`, default
+/// `upgradeFreeze` 100; charged per converted cell, never per block).
+pub const FREEZE_COST: i32 = 100;
+
+/// Whether broken blocks freeze their fluid neighbours
+/// (`containsActiveUpgradeFromList(upgrades, FREEZING)`).
+pub fn freezing_active(upgrades: &[UpgradeEntry]) -> bool {
+    active(upgrades, "freezing")
+}
+
+/// What freezing does to one neighbour cell of a just-broken block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FreezeOutcome {
+    /// Nothing: no fluid there, or a fluid freezing does not touch.
+    None,
+    /// A waterlogged block: clear the water, keep the block.
+    Unwaterlog,
+    /// Still water becomes packed ice.
+    PackedIce,
+    /// Still lava becomes obsidian.
+    Obsidian,
+    /// Flowing water or lava becomes cobblestone.
+    Cobblestone,
+}
+
+/// The freeze outcome for a neighbour cell: `fluid` is its fluid's registry
+/// id (`"minecraft:water"` / `"minecraft:lava"`, empty for none).
+pub fn freeze_outcome(fluid: &str, is_source: bool, waterlogged: bool) -> FreezeOutcome {
+    if waterlogged {
+        return FreezeOutcome::Unwaterlog;
+    }
+    match fluid {
+        "minecraft:water" if is_source => FreezeOutcome::PackedIce,
+        "minecraft:lava" if is_source => FreezeOutcome::Obsidian,
+        "minecraft:water" | "minecraft:lava" => FreezeOutcome::Cobblestone,
+        _ => FreezeOutcome::None,
+    }
+}
+
 /// The route for one break: void is the outer gate (a disallowed break
 /// drops nothing, magnet included), magnet routes inside it.
 pub fn drop_route(void_active: bool, magnet_active: bool, allowed: bool) -> DropRoute {
@@ -816,6 +855,60 @@ mod tests {
         assert_eq!(cost_per_block(&upgrades(&["void_junk"])), 210);
         assert_eq!(cost_per_block(&upgrades(&["void_junk", "magnet"])), 235);
         assert_eq!(reserve(&upgrades(&["void_junk"]), 3), 1890);
+    }
+
+    #[test]
+    fn freezing_is_active_only_when_installed_and_left_on() {
+        assert!(!freezing_active(&[]));
+        assert!(freezing_active(&upgrades(&["freezing"])));
+        assert!(!freezing_active(&upgrades(&["magnet"])));
+        let off = vec![UpgradeEntry {
+            name: "freezing".to_owned(),
+            active: false,
+        }];
+        assert!(
+            !freezing_active(&off),
+            "a switched-off freezing freezes nothing"
+        );
+    }
+
+    #[test]
+    fn freeze_targets_follow_the_fluid_and_its_source_state() {
+        assert_eq!(
+            freeze_outcome("minecraft:water", true, false),
+            FreezeOutcome::PackedIce
+        );
+        assert_eq!(
+            freeze_outcome("minecraft:lava", true, false),
+            FreezeOutcome::Obsidian
+        );
+        assert_eq!(
+            freeze_outcome("minecraft:water", false, false),
+            FreezeOutcome::Cobblestone
+        );
+        assert_eq!(
+            freeze_outcome("minecraft:lava", false, false),
+            FreezeOutcome::Cobblestone
+        );
+        // A waterlogged neighbour only loses its water, whatever the
+        // replacement state would have been.
+        assert_eq!(
+            freeze_outcome("minecraft:water", true, true),
+            FreezeOutcome::Unwaterlog
+        );
+        assert_eq!(freeze_outcome("", false, false), FreezeOutcome::None);
+        assert_eq!(
+            freeze_outcome("minecraft:milk", true, false),
+            FreezeOutcome::None
+        );
+    }
+
+    #[test]
+    fn freezing_costs_per_converted_cell_not_per_block() {
+        assert_eq!(FREEZE_COST, 100);
+        // The per-block price is unchanged: freezing charges per operation.
+        assert_eq!(cost_per_block(&upgrades(&["freezing"])), BASE_COST);
+        assert_eq!(cost_per_block(&upgrades(&["freezing", "magnet"])), 225);
     }
 
     #[test]

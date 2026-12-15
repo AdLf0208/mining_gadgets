@@ -21,6 +21,14 @@
 # teleported first so the chunks the fills touch are loaded.
 #
 # Default run:
+#  L  freezing: without the upgrade a stone break leaves its water/lava
+#     neighbours untouched (200 FE); with freezing installed the same break
+#     converts still water to packed ice and still lava to obsidian (100 FE
+#     per converted cell on top of the 200). Flowing-water conversion is
+#     unit-proven only: this engine ticks fluids synchronously on neighbour
+#     changes, so a placed flowing cell drains before the freeze snapshot
+#     and a source does not establish lateral flow within harness waits.
+#     SELFTEST=1 inverts the packed-ice expectation and FAILs here.
 #  K  filters + void: the filter readback starts empty/whitelist; with void
 #     installed and NO filters the break still drops (upstream allows) at
 #     210 FE; a blacklist cobblestone filter then voids the stone break
@@ -51,8 +59,8 @@
 #     breaks and the buffer is untouched;
 #  F  a flat buffer does nothing at all.
 #
-# SELFTEST=1 flips K's voided-ground assertion (J's, I's and A's are
-# unreachable after it): it must FAIL naming the observed count.
+# SELFTEST=1 flips L's packed-ice assertion (K's, J's, I's and A's are
+# unreachable after it): it must FAIL naming the observed block.
 set -Eeuo pipefail
 export LC_ALL=C
 [ -z "${MG_DEBUG:-}" ] || set -x
@@ -222,6 +230,16 @@ fire_at() { # fire_at X Y Z
     echo "  use-item: $(tr -d '\n' <<<"$click" | cut -c1-160)"
     ctl wait 20 >/dev/null
 }
+# Like fire_at, but reads happen before a ground drop's 10-tick pickup
+# delay lets the player collect it (the ground-count legs).
+fire_at_fast() { # fire_at_fast X Y Z
+    local aim click
+    aim=$(ctl look-at-block "$1" "$2" "$3" west 2>&1) || fail "cannot aim at $1,$2,$3: $aim"
+    ctl wait 2 >/dev/null
+    click=$(ctl use-item 2>&1) || true
+    echo "  use-item: $(tr -d '\n' <<<"$click" | cut -c1-160)"
+    ctl wait 4 >/dev/null
+}
 
 echo "== launch (The End arena, content + native bundle) =="
 launch
@@ -245,6 +263,57 @@ ctl wait 12 >/dev/null
 expect_energy 10000
 clear_cobble
 
+echo "== L: freezing converts fluid neighbours (100 FE per cell) =="
+freeze_setup() {
+    ctl command "execute in minecraft:the_end run setblock $((X0 + 2)) 101 0 minecraft:stone" >/dev/null
+    ctl command "execute in minecraft:the_end run setblock $((X0 + 2)) 101 1 minecraft:water" >/dev/null
+    ctl command "execute in minecraft:the_end run setblock $((X0 + 2)) 101 -1 minecraft:lava" >/dev/null
+    # Water from an earlier break flows along the row into the east/west
+    # neighbours; clear them so the freeze charge counts only the two
+    # planted source cells (the flowed cells convert too, correctly).
+    ctl command "execute in minecraft:the_end run setblock $((X0 + 1)) 101 0 minecraft:air" >/dev/null
+    ctl command "execute in minecraft:the_end run setblock $((X0 + 3)) 101 0 minecraft:air" >/dev/null
+    ctl wait 4 >/dev/null
+}
+# Inactive control: no freezing installed - both fluid neighbours stay put.
+freeze_setup
+fire_at $((X0 + 2)) 101 0
+l_water=$(block_name $((X0 + 2)) 101 1)
+l_lava=$(block_name $((X0 + 2)) 101 -1)
+[ "$l_water" = "minecraft:water" ] || fail "inactive: the water neighbour is '$l_water', expected minecraft:water"
+[ "$l_lava" = "minecraft:lava" ] || fail "inactive: the lava neighbour is '$l_lava', expected minecraft:lava"
+echo "  inactive: water neighbour $l_water, lava neighbour $l_lava (untouched)"
+expect_energy 9800
+frz_reply=$(reply_of "mininggadgets upgrade freezing" 'Mining Gadget upgrades:')
+echo "  upgrade reply: $frz_reply"
+[ "$frz_reply" = "Mining Gadget upgrades: freezing, per block 200, range 1 of 1." ] \
+    || fail "the freezing reply is '$frz_reply'"
+say "mininggadgets energy 10000"
+ctl wait 12 >/dev/null
+clear_cobble
+freeze_setup
+fire_at $((X0 + 2)) 101 0
+l_water=$(block_name $((X0 + 2)) 101 1)
+l_lava=$(block_name $((X0 + 2)) 101 -1)
+[ "$l_lava" = "minecraft:obsidian" ] || fail "freezing: the lava neighbour is '$l_lava', expected minecraft:obsidian"
+if [ "$SELFTEST" = 1 ]; then
+    echo "(selftest: asserting the water neighbour stayed water)"
+    l_expect_water="minecraft:water"
+else
+    l_expect_water="minecraft:packed_ice"
+fi
+[ "$l_water" = "$l_expect_water" ] \
+    || fail "freezing: the water neighbour is '$l_water', expected $l_expect_water"
+echo "  freezing: water neighbour $l_water, lava neighbour $l_lava"
+expect_energy 9600
+echo "  buffer 9600: 200 break + 100 packed ice + 100 obsidian"
+say "mininggadgets upgrade clear"
+ctl wait 12 >/dev/null
+say "mininggadgets energy 10000"
+ctl wait 12 >/dev/null
+expect_energy 10000
+clear_cobble
+
 echo "== K: filters gate void (blacklist cobblestone voids, empty allows) =="
 k_reply=$(reply_of "mininggadgets filter list" 'Mining Gadget filters:')
 echo "  filter list: $k_reply"
@@ -258,9 +327,15 @@ echo "  upgrade reply: $void_reply"
 # the drop lands on the ground, at void's 210 FE price.
 ctl command "execute in minecraft:the_end run setblock $((X0 + 2)) 101 0 minecraft:stone" >/dev/null
 ctl wait 4 >/dev/null
-fire_at $((X0 + 2)) 101 0
+fire_at_fast $((X0 + 2)) 101 0
 [ "$(block_name $((X0 + 2)) 101 0)" = "minecraft:air" ] || fail "the inert-void shot broke nothing"
+# Step away before counting: a drop landing within pickup reach vanishes
+# into the inventory during the wait (spawn-velocity lottery).
+ctl command "execute in minecraft:the_end run tp @s $((X0 - 10)).5 101 0.5" >/dev/null
+ctl wait 6 >/dev/null
 k_ground=$(ground_cobble); k_held=$(held_cobble)
+ctl command "execute in minecraft:the_end run tp @s $X0.5 101 0.5" >/dev/null
+ctl wait 10 >/dev/null
 [ "$k_ground" = 1 ] || fail "void inert: $k_ground cobblestone on the ground, expected 1"
 [ "$k_held" = 0 ] || fail "void inert: $k_held cobblestone in the inventory, expected 0"
 echo "  void with empty filters: ground cobblestone $k_ground (allowed, inert)"
@@ -347,9 +422,13 @@ echo "== J: magnet drops go to the inventory (225 FE), ground when inactive =="
 # and the shot pays the plain 200 FE.
 ctl command "execute in minecraft:the_end run setblock $((X0 + 2)) 101 0 minecraft:stone" >/dev/null
 ctl wait 4 >/dev/null
-fire_at $((X0 + 2)) 101 0
+fire_at_fast $((X0 + 2)) 101 0
 [ "$(block_name $((X0 + 2)) 101 0)" = "minecraft:air" ] || fail "the inactive-control shot broke nothing"
+ctl command "execute in minecraft:the_end run tp @s $((X0 - 10)).5 101 0.5" >/dev/null
+ctl wait 6 >/dev/null
 j_ground=$(ground_cobble); j_held=$(held_cobble)
+ctl command "execute in minecraft:the_end run tp @s $X0.5 101 0.5" >/dev/null
+ctl wait 10 >/dev/null
 [ "$j_ground" = 1 ] || fail "inactive: $j_ground cobblestone on the ground, expected 1"
 [ "$j_held" = 0 ] || fail "inactive: $j_held cobblestone in the inventory, expected 0"
 echo "  inactive: ground cobblestone $j_ground, inventory cobblestone $j_held"

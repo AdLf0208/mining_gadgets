@@ -22,9 +22,9 @@ use mod_api::{
 };
 
 use crate::runtime::{
-    Candidate, MIN_BEAM_RANGE, Pos, SizeMode, UpgradeEntry, affordable, bar_damage_for,
-    break_ticks, capacity, clamp_range, collect, cost_per_block, facing_from_yaw, is_valid,
-    max_range, reserve, tier,
+    Candidate, FREEZE_COST, FreezeOutcome, MIN_BEAM_RANGE, Pos, SizeMode, UpgradeEntry, affordable,
+    bar_damage_for, break_ticks, capacity, clamp_range, collect, cost_per_block, facing_from_yaw,
+    freeze_outcome, freezing_active, is_valid, max_range, reserve, tier,
 };
 
 /// The three gadget tiers of the jar, all the same item class upstream.
@@ -417,6 +417,104 @@ fn spend(host: &mut dyn ServerHost, place: &ItemPlace, cost: i32) -> bool {
     false
 }
 
+/// Take up to `want` FE from the gadget at `place`, returning what was
+/// actually taken (less when the buffer runs out mid-operation, as the
+/// freezing charge does per converted cell).
+fn charge_up_to(host: &mut dyn ServerHost, place: &ItemPlace, want: i32) -> i32 {
+    if want <= 0 {
+        return 0;
+    }
+    let Some(energy) = place.capability(host, &mod_api::ITEM_ENERGY) else {
+        return 0;
+    };
+    let amount = u32::try_from(want).unwrap_or(u32::MAX);
+    let took = host
+        .transaction(|host, tx| Ok::<u32, Infallible>(energy.extract(host, tx, amount)))
+        .unwrap_or(0);
+    i32::try_from(took).unwrap_or(0)
+}
+
+/// `RenderBlockTileEntity.freeze` reads: snapshotting one neighbour cell's
+/// freeze outcome before its block breaks. The snapshot is taken before the
+/// destroy because this engine ticks fluids synchronously during the
+/// break's neighbour updates — a flowing neighbour drains into the broken
+/// cell before a post-break read could see it, where upstream's
+/// tick-scheduled flow still shows it. Conversions are applied only when
+/// the break succeeds, so a refused target freezes nothing.
+fn freeze_snapshot(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: Pos,
+) -> Vec<(Pos, FreezeOutcome)> {
+    const DIRS: [Pos; 6] = [
+        [0, -1, 0],
+        [0, 1, 0],
+        [0, 0, -1],
+        [0, 0, 1],
+        [-1, 0, 0],
+        [1, 0, 0],
+    ];
+    let mut snapshot = Vec::new();
+    for dir in DIRS {
+        let npos = [pos[0] + dir[0], pos[1] + dir[1], pos[2] + dir[2]];
+        let Some(fluid) = level.fluid_state(&*host, npos) else {
+            continue;
+        };
+        if fluid.is_empty() {
+            continue;
+        }
+        let waterlogged =
+            level.block_property(&*host, npos, "waterlogged").as_deref() == Some("true");
+        let block_id = level
+            .block(&*host, npos)
+            .map(|block| block.id(&*host).to_owned());
+        let fluid_id = match block_id.as_deref() {
+            Some(id @ ("minecraft:water" | "minecraft:lava")) => id,
+            _ if waterlogged => "minecraft:water",
+            _ => "",
+        };
+        let outcome = freeze_outcome(fluid_id, fluid.is_source(), waterlogged);
+        if outcome != FreezeOutcome::None {
+            snapshot.push((npos, outcome));
+        }
+    }
+    snapshot
+}
+
+/// Apply a freeze snapshot after its block broke: each cell converts —
+/// still water to packed ice, still lava to obsidian, flowing either to
+/// cobblestone, a waterlogged block merely loses its water — at
+/// `FREEZE_COST` FE per converted cell, charged before the write as
+/// upstream drains first. Conversions stop when the buffer empties
+/// (upstream's negative-energy tail is the recorded correction: nothing
+/// converts for free).
+fn apply_freeze(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    place: &ItemPlace,
+    snapshot: Vec<(Pos, FreezeOutcome)>,
+) {
+    for (npos, outcome) in snapshot {
+        if charge_up_to(host, place, FREEZE_COST) == 0 {
+            break;
+        }
+        let state = match outcome {
+            FreezeOutcome::Unwaterlog => level.block_state(&*host, npos).and_then(|state| {
+                state
+                    .with(&host.block_states(), "waterlogged", "false")
+                    .ok()
+            }),
+            FreezeOutcome::PackedIce => host.block_state_id("minecraft:packed_ice"),
+            FreezeOutcome::Obsidian => host.block_state_id("minecraft:obsidian"),
+            FreezeOutcome::Cobblestone => host.block_state_id("minecraft:cobblestone"),
+            FreezeOutcome::None => None,
+        };
+        if let Some(state) = state {
+            let _ = level.set_block(host, npos, state, mod_api::BlockUpdateFlags::CLIENTS);
+        }
+    }
+}
+
 /// Give `cost` FE back to the gadget at `place`, when a break it paid for did
 /// not happen.
 fn refund(host: &mut dyn ServerHost, place: &ItemPlace, cost: i32) {
@@ -643,6 +741,13 @@ fn fire(host: &mut dyn ServerHost, player: PlayerRef, hand: Hand, start: Pos, fa
         if !spend(host, &place, cost) {
             break;
         }
+        // Freeze reads come before the destroy (see `freeze_snapshot`): a
+        // refused target below discards them unpaid.
+        let freeze = if freezing_active(&upgrades) {
+            freeze_snapshot(host, level, *pos)
+        } else {
+            Vec::new()
+        };
         // The player's own break (`ServerPlayerGameMode.destroyBlock`), as FTB Ultimine breaks a
         // vein: a spectator, an adventure tool, a game-master block without the permission and a
         // dedicated server's spawn protection all leave the block, per target, and the drop is the
@@ -656,6 +761,7 @@ fn fire(host: &mut dyn ServerHost, player: PlayerRef, hand: Hand, start: Pos, fa
         }
         hardness.push(*of_block);
         broken += 1;
+        apply_freeze(host, level, &place, freeze);
     }
     if broken > 0 {
         // The authorized break wears the held tool by one a block; the bar is the charge display, so

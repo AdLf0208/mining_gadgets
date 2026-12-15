@@ -302,7 +302,8 @@ parameters) and the `SizeMode` variants slice 1 never constructs.
    superseded in 0.2.4** — see the magnet section below (drops route to the
    firing player's inventory); **void junk landed in 0.2.5** once the filter
    surface below unblocked it (void is the outer gate over magnet routing);
-   freezing and light placer remain unported here.
+   **freezing landed in 0.2.6** (see the freezing section below); light
+   placer remains unported here.
 6. **No energy interop beyond the buffer**: the gadget answers
    `Capabilities.Energy.ITEM` and keeps its charge in `custom_data`, so a
    charging block from another port can fill it, but this slice ships no charger
@@ -1257,3 +1258,127 @@ target in range leaves frosted ice or ice in the aimed cell at the gated
 FE price with the buffer delta quoted; the inactive control leaves the
 water untouched at 200 FE; `SELFTEST=1` inverts the cell expectation and
 must FAIL EXIT:1 naming the observed block.
+
+## Freezing upgrade effect (0.2.6, 2026-12-15)
+
+Deviations item 5 is fixed for freezing: a laser break with freezing
+installed converts its fluid neighbours, at 100 FE per converted cell on
+top of the break price. Evidence:
+`ports/_shared/evidence/mininggadgets/freezing/` (gate log first, including
+the two failed in-game attempts that shaped the snapshot design). Upstream
+was re-read at tag v1.18.8 `37b5fcc8f8615e216944f6ebdd6ba3ff4bfe4481`
+(clone deleted after the gate log).
+
+### Gate cites and cost derivation (brief assumption corrected)
+
+Upstream freezing never makes frosted ice. Identity:
+`Upgrade.FREEZING("freezing", Registration.FREEZING, () -> 0)` at
+`Upgrade.java:32` ("applied at operation based on config"), item
+`upgrade_freezing` at `Registration.java:85`. Cost re-derived:
+`UPGRADECOST_FREEZE` default **100** (`Config.java:98-99`, "Cost per block
+Frozen") charged **per converted neighbour cell**, not per block broken
+(freezing's per-block cost is 0; the port already priced it that way). With
+the 200 FE base (`Config.java:68-69`) a freezing break costs 200 plus 100
+per converted cell. Mechanics: at break completion
+(`RenderBlockTileEntity.setDurability` lines 183-186) `freeze()` scans the
+six neighbours of the broken block: still lava → **obsidian**, still water
+→ **packed ice**, flowing water or lava → **cobblestone**, each charged
+before the write; a waterlogged neighbour merely loses its water
+(`replaceBlockWithAlternative` lines 220-246, waterlogged branch first).
+Freezing particles on aimed sources (`MiningGadget.java:429-435`) are the
+client half, not ported.
+
+### What landed (0.2.6)
+
+- Pure rule `runtime::freeze_outcome` (+ `freezing_active`, `FREEZE_COST`):
+  waterlogged → clear water only; still water → packed ice; still lava →
+  obsidian; flowing either → cobblestone; anything else → nothing.
+- In `fire()`, when freezing is active the six neighbours' outcomes are
+  snapshotted **before** each destroy and applied only on a successful
+  break: charge `FREEZE_COST` per cell (partial charge allowed, stopping
+  at an empty buffer), then `set_block` the outcome state (waterlogged
+  flips via `BlockState::with`). Snapshot-before-destroy is the recorded
+  engine deviation: this engine ticks fluids synchronously during the
+  break's neighbour updates, so a post-break read misses flowing
+  neighbours that upstream's tick-scheduled flow still shows (measured in
+  game: a placed flowing cell drained before the post-break read, and a
+  source did not establish lateral flow within harness waits — the
+  flowing→cobblestone outcome is therefore unit-proven only, with source
+  conversions proven in game). Upstream's empty-buffer tail (conversions
+  continue on negative energy) is corrected: nothing converts for free.
+  The charge-before-write order and per-cell price match upstream.
+
+### TDD and ladder
+
+Red first, forwarded (`test-red.log`): 51 passed, 2 failed (freeze outcome
+table and freezing-active under stubs; the 50 baseline intact, cost pin
+green). Green: **53 passed**. Clippy exit 0 forwarded; fmt `--check` exit
+0 forwarded after applying its hunks locally. Package build x2 forwarded
+byte-identical (final bytes after the snapshot refactor:
+`d1d2c62e…96a6`); `cargo horizon-mod check` exit 0; `fits` `7ec3f5b made
+for` exit 0; `verify-sdk-package.py` 1/1 forwarded and fresh local (tests
+line 53). Queue at decisions: local slots saturated (5/5, 10-17 waiting),
+so every compile step forwarded first. Launcher binary per leg (released
+0.2.110 primary, per repin): game build — forwarded released EXIT:7 fresh
+twice (once per byte-set, far-side Nightly gap), scoped-local released
+EXIT:0 both times (`native-7ec3f5b-cedda736e885` first bytes,
+`native-7ec3f5b-c5f210979952` final bytes), **no pin-built override used
+anywhere**. E2E legs: forwarded attempts EXIT:1 at the far-side export
+build (kept, with disclosed recap on the selftest one); local legs on the
+released export. Two in-game failures shaped the final harness and are
+kept in the evidence: the first favouring cell read (flowed east/west
+neighbours converting correctly under upstream rules, fixed by clearing
+those cells in setup) and the flowing-cell drain (fixed by the snapshot
+design above for source fluids; flowing itself unit-only per the
+deviation). Ground-count legs also hardened after a pickup-reach flake
+(fast fire + step-aside reads); assertions unchanged in strength.
+
+### In-game proof (new bytes, phases L then K, J, I, A-H in one run)
+
+Default leg `e2e-pass.log` **PASS + EXIT:0**: inactive control — water and
+lava neighbours read `minecraft:water` / `minecraft:lava` untouched at
+buffer 9800 (200 exact); freezing install reply exact `Mining Gadget
+upgrades: freezing, per block 200, range 1 of 1.`; active break reads
+`minecraft:packed_ice` (south) and `minecraft:obsidian` (north) at buffer
+**9600** (200 + 100 + 100 exact, quoted in the log). Filters/void K,
+magnet J, battery I, phases A-H and the unmodded control all stay green in
+the same run. SELFTEST leg **FAIL + EXIT:1** at phase L: `freezing: the
+water neighbour is 'minecraft:packed_ice', expected minecraft:water`,
+naming the observed block. Coverage: source-water and source-lava
+conversions `tested` in game; flowing→cobblestone and waterlogged-clear
+`tested` at unit level (engine fluid timing deviation above); per-cell
+100 FE pricing `tested` in game (9600) and unit; freezing particles
+`not ported` (client half, item 3); light placer remains the item-5
+remainder.
+
+### Changelog for 0.2.6
+
+Freezing now works: with the freezing upgrade installed, every block the
+laser breaks freezes its fluid neighbours — still water becomes packed
+ice, still lava becomes obsidian, flowing water or lava becomes
+cobblestone, and a waterlogged block simply loses its water — at 100 FE
+per converted cell on top of the usual per-block price. Without the
+upgrade, fluids are untouched exactly as before. Proved in game: packed
+ice and obsidian neighbours at the exact 400 FE total for the break plus
+both conversions, both fluids untouched at 200 FE in the inactive
+control, SELFTEST failing on the observed packed-ice cell, and every
+earlier phase unchanged. Package: 163 entries, 145592 B, sha256
+d1d2c62e6e6b5a264f0072aa4116975a9245b96e8213b3fdae5f5befa4cb96a6.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+Light Placer upgrade effect (gap line: deviations item 5 remainder, the
+last unported upgrade effect; upstream `Upgrade.LIGHT_PLACER` with
+per-operation config pricing at `Config.UPGRADECOST_LIGHT`). Gate first
+whether the laser path can place a light block (minerslight) into the
+aimed cell from `fire()` at pin 7ec3f5b and re-derive its cost rule from
+`Config` at the gate. Concrete assertion if expressible: with `light_placer`
+active, firing at the aimed air cell places `mininggadgets:minerslight`
+there at the gated FE price (buffer delta quoted in the log); the inactive
+control leaves the cell air at 200 FE for the aimed block; `SELFTEST=1`
+inverts the cell expectation and must FAIL EXIT:1 naming the observed
+block. The minerslight block itself is content item 9 of the deviations
+list (blocks not carried), so the gate must also state whether its
+registration lands in the same slice or blocks it.
