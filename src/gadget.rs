@@ -24,8 +24,8 @@ use mod_api::{
 use crate::runtime::{
     Candidate, FREEZE_COST, FreezeOutcome, LIGHT_COST, MIN_BEAM_RANGE, Pos, SizeMode, UpgradeEntry,
     affordable, bar_damage_for, break_ticks, capacity, clamp_range, collect, cost_per_block,
-    facing_from_yaw, freeze_outcome, freezing_active, is_valid, light_cell, light_placer_active,
-    light_places, max_range, reserve, tier,
+    energy_after_extract, energy_after_insert, facing_from_yaw, freeze_outcome, freezing_active,
+    is_valid, light_cell, light_placer_active, light_places, max_range, reserve, tier,
 };
 
 /// The three gadget tiers of the jar, all the same item class upstream.
@@ -249,7 +249,7 @@ impl Sight {
 // ---------------------------------------------------------------------------
 
 /// The `minecraft:custom_data` compound of `stack`, empty when it carries none.
-fn custom_data_of(stack: &ItemStack) -> Compound {
+pub(crate) fn custom_data_of(stack: &ItemStack) -> Compound {
     match data_value(stack) {
         Some(Tag::Compound(data)) => data,
         _ => Compound::new(),
@@ -268,7 +268,7 @@ fn data_value(stack: &ItemStack) -> Option<Tag> {
 /// Replace `stack`'s `minecraft:custom_data` with `data` (removed when empty),
 /// keeping every other component: the 0.1.0 `set_other` wrote one key, so the
 /// keys beside it must survive.
-fn write_custom_data(stack: &mut ItemStack, data: Compound) {
+pub(crate) fn write_custom_data(stack: &mut ItemStack, data: Compound) {
     let mut patch = Compound::new();
     if data.is_empty() {
         let removal = format!("!{CUSTOM_DATA}");
@@ -658,6 +658,11 @@ fn is_game_master_block(id: &str) -> bool {
 
 /// The block at `pos`, as the pure target rules take it.
 fn candidate(host: &mut dyn ServerHost, level: LevelRef, pos: Pos) -> Candidate {
+    // A standing ghost is judged as the block it stands for, never as itself
+    // (a block entity with no hardness would drop out of the plane).
+    if let Some(original) = ghost_original(host, level, pos) {
+        return original;
+    }
     let Some(state) = level.block_state(&*host, pos) else {
         // Not loaded, out of height: nothing a player could mine.
         return Candidate {
@@ -693,9 +698,36 @@ fn candidate(host: &mut dyn ServerHost, level: LevelRef, pos: Pos) -> Candidate 
     }
 }
 
+/// The candidate a standing ghost stands for: the original block's own rules
+/// (hardness, water, door), read from the state saved at placement, not from
+/// the stand-in. None when no ghost stands there.
+fn ghost_original(host: &mut dyn ServerHost, level: LevelRef, pos: Pos) -> Option<Candidate> {
+    let holds = level
+        .block(&*host, pos)
+        .is_some_and(|block| block.id(&*host) == crate::ghost::GHOST_BLOCK);
+    if !holds {
+        return None;
+    }
+    let (state, id) = {
+        let ghosts = GHOSTS.lock().expect("ghosts are never poisoned");
+        let ghost = ghosts.get(&(level, pos))?;
+        (ghost.state, ghost.id.clone())
+    };
+    let states = host.block_states();
+    let waterlogged = state.property(&states, "waterlogged").ok().flatten() == Some("true");
+    Some(Candidate {
+        air: false,
+        fluid: waterlogged,
+        waterlogged,
+        hardness: states.destroy_speed(state).unwrap_or(-1.0),
+        block_entity: false,
+        door: id.ends_with("_door"),
+    })
+}
+
 /// A face as the unit vector the pure plane rules take (`BlockFace` is the
 /// enum, `Direction`'s normal is what `MiningCollect.collect` reads).
-fn face_vector(face: BlockFace) -> Pos {
+pub(crate) fn face_vector(face: BlockFace) -> Pos {
     match face {
         BlockFace::Down => [0, -1, 0],
         BlockFace::Up => [0, 1, 0],
@@ -779,6 +811,11 @@ fn fire(host: &mut dyn ServerHost, player: PlayerRef, hand: Hand, start: Pos, fa
         }
         return;
     }
+    // Every route ends a ghost's countdown here (the held tick, the press pulse
+    // and the air ray): put the original block back before anything breaks.
+    for (pos, _) in &targets {
+        ghost_restore(host, level, *pos);
+    }
     let energy = energy_of(&data);
     if energy < reserve(&upgrades, range) {
         return;
@@ -847,27 +884,497 @@ pub(crate) fn right_click(host: HostSide<'_>, event: &mut RightClickBlockEvent<'
     let face = event.click.hit.face;
     let hand = event.click.hand;
     let uuid = event.click.player;
-    let held = match host {
+    let (held, is_client) = match host {
         HostSide::Server(host) => {
             let held = event
                 .click
                 .stack
                 .is_some_and(|stack| is_gadget(&stack.item().id(&*host)));
-            if held && let Some(player) = host.player(uuid) {
+            if held
+                && let Some(player) = host.player(uuid)
+                && pulse_allowed(host, player)
+            {
+                // The pulse fired; start the use so held ticks
+                // accumulate toward the next block (on_use_tick).
+                // Repeat presses while held skip the pulse above.
                 fire(host, player, hand, pos, face);
+                if let Some(living) = host.living(player.entity()) {
+                    let _ = living.start_using_item(&mut *host, hand);
+                }
             }
-            held
+            (held, false)
         }
-        HostSide::Client(host) => event
-            .click
-            .stack
-            .is_some_and(|stack| is_gadget(&stack.item().id(host))),
+        HostSide::Client(host) => (
+            event
+                .click
+                .stack
+                .is_some_and(|stack| is_gadget(&stack.item().id(host))),
+            true,
+        ),
     };
-    if !held {
+    // Client prediction continues so the held use (and with it the
+    // beam's in-use gate) starts on this side; the server claim below
+    // stays authoritative for the shot itself.
+    if !held || is_client {
         return Flow::Continue;
     }
     *event.cancellation_result = InteractionResult::Success;
     Flow::Cancel
+}
+
+/// Per-player held-use dig accumulation (centre block, ticks counted),
+/// keyed by player UUID. Cleared targets restart the count (see
+/// `runtime::dig_step`); stale entries sit harmlessly until the same
+/// player uses a gadget again.
+type DigState = std::sync::Mutex<std::collections::HashMap<u128, (Option<Pos>, u32)>>;
+
+static DIG_STATE: std::sync::LazyLock<DigState> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Players whose gadget use is currently running (press pulse fired,
+/// use started), mapped to the game time of the last press pulse or
+/// repeat. A held mouse re-sends block uses at this pin (measured:
+/// the obsidian behind the near stone broke inside a 2s hold with no
+/// dig fire, run 49619405460), so repeat presses while marked are not
+/// pulses — the tick continuation owns firing until release. The mark
+/// refreshes on each repeat and release clears it; the 40-tick window
+/// is only a backstop if a release is ever missed.
+static USING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u128, i64>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+const USING_REPEAT_WINDOW: i64 = 40;
+
+/// How recently a press must have arrived for the held use to still be
+/// running: a held mouse re-sends its block use every 4 ticks at this pin
+/// (the measured 1,2,3,1 dig trace cycles of runs 49640078327 and
+/// 50165478188 under the old 2-tick window), so the window covers one
+/// repeat period plus slack.
+const USING_FRESH_WINDOW: i64 = 6;
+
+/// One standing renderblock ghost.
+struct Ghost {
+    /// The original block's exact state, restored when the ghost is taken back.
+    state: mod_api::BlockState,
+    /// The original block's id, what the client draws.
+    id: String,
+    /// The original state's canonical text (`/setblock`'s form): what the
+    /// client parses back into the exact properties, and what an orphan
+    /// regrows from after a reload.
+    text: String,
+    /// The crack stage last written to the block entity.
+    stage: u8,
+    /// The server tick counter when the gadget last touched it.
+    seen: u64,
+    /// The player whose gadget stands over it.
+    player: u128,
+}
+
+/// The standing ghosts' map: one entry per (level, cell).
+type GhostCells = std::sync::Mutex<std::collections::HashMap<(LevelRef, Pos), Ghost>>;
+
+/// The standing ghosts by (level, cell): the server half of the renderblock.
+static GHOSTS: std::sync::LazyLock<GhostCells> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// The server tick counter the ghosts age on, bumped by [`sweep_ghosts`].
+static SERVER_TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A ghost no gadget touched for this many server ticks regrows (upstream's
+/// ten-tick regrow), so a missed release cannot strand a renderblock.
+const GHOST_IDLE_TICKS: u64 = 10;
+
+/// Write the ghost's payload (the original block id, its exact state text and
+/// the crack stage) into its block entity, which syncs it to the clients that
+/// see the cell. The id is kept beside the text so a client from before the
+/// text existed still draws something.
+fn ghost_write(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: Pos,
+    id: &str,
+    text: &str,
+    stage: u8,
+) {
+    let Some(entity) = host.block_entity(level, pos) else {
+        return;
+    };
+    let mut data = Compound::new();
+    data.insert(crate::ghost::NBT_BLOCK.into(), Tag::String(id.into()));
+    data.insert(crate::ghost::NBT_STATE.into(), Tag::String(text.into()));
+    data.insert(crate::ghost::NBT_STAGE.into(), Tag::Int(i32::from(stage)));
+    let _ = entity.merge_data(host, data);
+}
+
+/// Keep a ghost standing over `pos` at `stage` for `player`, remembering the
+/// original state the first time. Does nothing when the cell already holds a
+/// ghost (restaged) or when no block is there.
+fn ghost_place(host: &mut dyn ServerHost, level: LevelRef, pos: Pos, stage: u8, player: u128) {
+    let now = SERVER_TICKS.load(std::sync::atomic::Ordering::Relaxed);
+    enum Action {
+        Nothing,
+        Restage(u8, String, String),
+        Fresh,
+    }
+    let action = {
+        let stands = level
+            .block(&*host, pos)
+            .is_some_and(|block| block.id(&*host) == crate::ghost::GHOST_BLOCK);
+        let mut ghosts = GHOSTS.lock().expect("ghosts are never poisoned");
+        if !stands {
+            // The cell changed under a remembered ghost (a command, another
+            // break): forget it, never restage a block that is no longer ours.
+            ghosts.remove(&(level, pos));
+        }
+        match ghosts.get_mut(&(level, pos)) {
+            Some(ghost) => {
+                ghost.seen = now;
+                ghost.player = player;
+                if ghost.stage == stage {
+                    Action::Nothing
+                } else {
+                    ghost.stage = stage;
+                    Action::Restage(stage, ghost.id.clone(), ghost.text.clone())
+                }
+            }
+            None => Action::Fresh,
+        }
+    };
+    match action {
+        Action::Nothing => {}
+        Action::Restage(stage, id, text) => ghost_write(host, level, pos, &id, &text, stage),
+        Action::Fresh => {
+            let Some(state) = level.block_state(&*host, pos) else {
+                return;
+            };
+            let Some(block) = level.block(&*host, pos) else {
+                return;
+            };
+            let id = block.id(&*host);
+            if id == crate::ghost::GHOST_BLOCK {
+                return;
+            }
+            // The exact state as `/setblock` reads it back: the properties
+            // survive into the payload, the draw and a reload's regrow. The
+            // id alone is the fallback when the host cannot serialize it.
+            let text = host.block_state_string(state).unwrap_or_else(|| id.clone());
+            let Some(ghost_state) = host.block_state_id(crate::ghost::GHOST_BLOCK) else {
+                return;
+            };
+            GHOSTS.lock().expect("ghosts are never poisoned").insert(
+                (level, pos),
+                Ghost {
+                    state,
+                    id: id.clone(),
+                    text: text.clone(),
+                    stage,
+                    seen: now,
+                    player,
+                },
+            );
+            let _ = level.set_block(host, pos, ghost_state, mod_api::BlockUpdateFlags::CLIENTS);
+            ghost_write(host, level, pos, &id, &text, stage);
+        }
+    }
+}
+
+/// Take the ghost at `pos` back: the original state returns when the cell
+/// still holds the ghost. Safe when none stands.
+fn ghost_restore(host: &mut dyn ServerHost, level: LevelRef, pos: Pos) {
+    let Some(ghost) = GHOSTS
+        .lock()
+        .expect("ghosts are never poisoned")
+        .remove(&(level, pos))
+    else {
+        return;
+    };
+    let stands = level
+        .block(&*host, pos)
+        .is_some_and(|block| block.id(&*host) == crate::ghost::GHOST_BLOCK);
+    if stands {
+        let _ = level.set_block(host, pos, ghost.state, mod_api::BlockUpdateFlags::CLIENTS);
+    }
+}
+
+/// Take back every ghost `player`'s gadget stands over (a release).
+fn ghost_restore_player(host: &mut dyn ServerHost, player: u128) {
+    let cells: Vec<(LevelRef, Pos)> = GHOSTS
+        .lock()
+        .expect("ghosts are never poisoned")
+        .iter()
+        .filter(|(_, ghost)| ghost.player == player)
+        .map(|(cell, _)| *cell)
+        .collect();
+    for (level, pos) in cells {
+        ghost_restore(host, level, pos);
+    }
+}
+
+/// The cells `player`'s gadget left ghosts on in `level`: what the held plane
+/// diff takes back when the plane moves or the countdown fires.
+fn ghosts_of(level: LevelRef, player: u128) -> Vec<Pos> {
+    GHOSTS
+        .lock()
+        .expect("ghosts are never poisoned")
+        .iter()
+        .filter(|((at, _), ghost)| *at == level && ghost.player == player)
+        .map(|((_, pos), _)| *pos)
+        .collect()
+}
+
+/// Age the ghosts once per server tick and regrow the ones no gadget touched
+/// for [`GHOST_IDLE_TICKS`]. Called from the `server_tick` hook.
+pub(crate) fn sweep_ghosts(host: &mut dyn ServerHost) {
+    let now = SERVER_TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let stale: Vec<(LevelRef, Pos)> = GHOSTS
+        .lock()
+        .expect("ghosts are never poisoned")
+        .iter()
+        .filter(|(_, ghost)| now.saturating_sub(ghost.seen) > GHOST_IDLE_TICKS)
+        .map(|(cell, _)| *cell)
+        .collect();
+    for (level, pos) in stale {
+        ghost_restore(host, level, pos);
+    }
+}
+
+/// The ghost block entity's own tick: an orphan (a saved world loaded with a
+/// ghost the map does not know) regrows to the block its payload names. Live
+/// ghosts age in [`sweep_ghosts`], which knows their level and exact state, so
+/// this only fires for leftovers.
+pub(crate) fn ghost_tick(
+    host: &mut dyn ServerHost,
+    pos: Pos,
+    entity: &mut mod_api::ModBlockEntityView<'_>,
+) {
+    let known = GHOSTS
+        .lock()
+        .expect("ghosts are never poisoned")
+        .keys()
+        .any(|(_, at)| *at == pos);
+    if known {
+        return;
+    }
+    // The payload's exact state text wins; a ghost saved before it existed
+    // regrows to its id's default state.
+    let state = match entity.nbt.get(&(*crate::ghost::NBT_STATE).into()) {
+        Some(Tag::String(text)) => host.block_state_id(&text.to_string_lossy()),
+        _ => match entity.nbt.get(&(*crate::ghost::NBT_BLOCK).into()) {
+            Some(Tag::String(id)) => host.block_state_id(&id.to_string_lossy()),
+            _ => return,
+        },
+    };
+    let Some(state) = state else {
+        return;
+    };
+    let levels: Vec<LevelRef> = host.levels().list_levels();
+    for level in levels {
+        let holds = level
+            .block(&*host, pos)
+            .is_some_and(|block| block.id(&*host) == crate::ghost::GHOST_BLOCK);
+        if holds {
+            let _ = level.set_block(host, pos, state, mod_api::BlockUpdateFlags::CLIENTS);
+            return;
+        }
+    }
+}
+
+/// Whether a press pulse should fire (not a held repeat), marking the
+/// press time either way.
+fn pulse_allowed(host: &mut dyn ServerHost, player: PlayerRef) -> bool {
+    let now = player
+        .level(&*host)
+        .and_then(|level| level.game_time(&*host))
+        .unwrap_or(0);
+    let mut marks = USING.lock().expect("using marks are never poisoned");
+    let repeated = marks
+        .get(&player.uuid())
+        .is_some_and(|&marked| now - marked < USING_REPEAT_WINDOW);
+    marks.insert(player.uuid(), now);
+    !repeated
+}
+
+/// `ItemPart::release_using` (server only): the held use ended, so the
+/// next press is a fresh pulse again.
+pub(crate) fn release_using(host: HostSide<'_>, event: &mut mod_api::ReleaseUsingEvent<'_>) {
+    let HostSide::Server(host) = host else {
+        return;
+    };
+    let mut player = host.players().acting_player();
+    if player.is_none() {
+        player = (|| {
+            let id = u32::try_from(event.entity?).ok()?;
+            let uuid = host.entity(id)?.uuid(&mut *host)?;
+            host.player(uuid)
+        })();
+    }
+    if let Some(player) = player {
+        let uuid = player.uuid();
+        USING
+            .lock()
+            .expect("using marks are never poisoned")
+            .remove(&uuid);
+        // The held use ended: its ghost goes back to the original block.
+        ghost_restore_player(host, uuid);
+    }
+}
+
+/// Held-use continuation, driven by `on_use_tick`: a manually
+/// started server use never stops at this pin (no stop API; the
+/// client never started one to release), so accumulation runs only
+/// while repeat presses keep the mark fresh (within 2 ticks — repeats
+/// arrive every tick or two during a genuine hold, measured via the
+/// dig trace). After release the repeats stop, accumulation halts
+/// within 2 ticks (below any countdown), and the stale mark clears
+/// the dig state. Fires through the pulse path when the countdown
+/// completes.
+pub(crate) fn on_use_tick(host: HostSide<'_>, event: &mut mod_api::OnUseTickEvent<'_>) {
+    let HostSide::Server(host) = host else {
+        return;
+    };
+    if !is_gadget(&event.stack.item().id(&*host)) {
+        return;
+    }
+    let mut player = host.players().acting_player();
+    if player.is_none() {
+        player = (|| {
+            let id = u32::try_from(event.entity?).ok()?;
+            let uuid = host.entity(id)?.uuid(&mut *host)?;
+            host.player(uuid)
+        })();
+    }
+    let Some(player) = player else {
+        return;
+    };
+    let uuid = player.uuid();
+    let now = player
+        .level(&*host)
+        .and_then(|level| level.game_time(&*host))
+        .unwrap_or(0);
+    let fresh = USING
+        .lock()
+        .expect("using marks are never poisoned")
+        .get(&uuid)
+        .is_some_and(|&marked| now - marked <= USING_FRESH_WINDOW);
+    if !fresh {
+        {
+            let mut state = DIG_STATE.lock().expect("dig state is never poisoned");
+            if let Some(entry) = state.get_mut(&uuid) {
+                *entry = (None, 0);
+            }
+        }
+        // No running use: any ghost this player left goes back.
+        ghost_restore_player(host, uuid);
+        return;
+    }
+    let mut hand_is_gadget = |hand: Hand| {
+        ItemPlace::PlayerHand { player: uuid, hand }
+            .stack(&mut *host)
+            .is_some_and(|stack| is_gadget(&stack.item().id(&*host)))
+    };
+    let hand = if hand_is_gadget(Hand::Main) {
+        Some(Hand::Main)
+    } else if hand_is_gadget(Hand::Off) {
+        Some(Hand::Off)
+    } else {
+        None
+    };
+    let Some(hand) = hand else {
+        return;
+    };
+    dig_tick(host, player, hand, event.stack);
+}
+
+/// One held tick for one player: accumulate toward the aimed block's
+/// countdown and fire through the pulse path when it completes.
+fn dig_tick(host: &mut dyn ServerHost, player: PlayerRef, hand: Hand, stack: &ItemStack) {
+    let uuid = player.uuid();
+    let hit = player
+        .entity()
+        .pick(&*host, f64::from(MIN_BEAM_RANGE))
+        .filter(|hit| !hit.miss);
+    let (target, need, plane) = match &hit {
+        Some(hit) => {
+            let face = face_vector(hit.face);
+            let data = custom_data_of(stack);
+            let upgrades = read_upgrades(&data);
+            let range = clamp_range(read_range(&data).min(max_range(&upgrades)));
+            let body = player.entity();
+            let facing = facing_from_yaw(f64::from(body.head_yaw(&*host).unwrap_or(0.0)));
+            let player_y = body.position(&*host).map_or(f64::NAN, |at| at[1]);
+            let Some(level) = player.level(&*host) else {
+                return;
+            };
+            // Every legal cell of the plane: the countdown's hardness average
+            // and the cells the ghost stands over are the same set.
+            let cells: Vec<(Pos, f32)> =
+                collect(hit.block, face, facing, range, SizeMode::Auto, player_y)
+                    .into_iter()
+                    .filter_map(|pos| {
+                        let candidate = candidate(host, level, pos);
+                        is_valid(&candidate).then_some((pos, candidate.hardness.max(0.0)))
+                    })
+                    .collect();
+            if cells.is_empty() {
+                (None, 0, Vec::new())
+            } else {
+                let hardness: Vec<f32> = cells.iter().map(|(_, of_block)| *of_block).collect();
+                let plane: Vec<Pos> = cells.iter().map(|(pos, _)| *pos).collect();
+                (
+                    Some(hit.block),
+                    break_ticks(
+                        &hardness,
+                        range,
+                        tier(&upgrades, "efficiency_1"),
+                        haste_level(&*host, player),
+                        has_fatigue(&*host, player),
+                    ),
+                    plane,
+                )
+            }
+        }
+        None => (None, 0, Vec::new()),
+    };
+    let (next_target, next_ticks, fire_now) = {
+        let mut state = DIG_STATE.lock().expect("dig state is never poisoned");
+        let entry = state.entry(uuid).or_insert((None, 0));
+        let (next_target, next_ticks, fire_now) =
+            crate::runtime::dig_step(entry.0, entry.1, target, need);
+        *entry = (next_target, next_ticks);
+        (next_target, next_ticks, fire_now)
+    };
+    if std::env::var_os("MG_BEAM_TRACE").is_some() {
+        use std::io::Write as _;
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/opencode/mg-beam-trace.log")
+        {
+            let _ = writeln!(
+                file,
+                "[mg-dig] target={next_target:?} need={need} -> ticks={next_ticks} fire={fire_now}",
+            );
+        }
+    }
+    // The renderblock follows the countdown cell by cell: every standing ghost
+    // the plane no longer holds is taken back (the aim moved, or the countdown
+    // fired), and the whole plane is restaged while it counts. Upstream ghosts
+    // every target; the plane is the set the pulse would break.
+    if let Some(level) = player.level(&*host) {
+        let standing = ghosts_of(level, uuid);
+        let keep: &[Pos] = if fire_now { &[] } else { &plane };
+        for pos in crate::runtime::ghosts_to_restore(&standing, keep) {
+            ghost_restore(host, level, pos);
+        }
+        if !fire_now && crate::runtime::ghost_shown(next_ticks, need) {
+            let stage = crate::runtime::ghost_stage(next_ticks, need);
+            for pos in &plane {
+                ghost_place(host, level, *pos, stage, uuid);
+            }
+        }
+    }
+    if fire_now && let Some(hit) = hit {
+        fire(host, player, hand, hit.block, face_vector(hit.face));
+    }
 }
 
 /// `ItemPart::use_item`: a right click in the air ray-casts to the beam range and
@@ -881,8 +1388,12 @@ pub(crate) fn use_in_air(
         && let Some(player) = host.player(event.player)
         && let Some(hit) = player.entity().pick(&*host, f64::from(MIN_BEAM_RANGE))
         && !hit.miss
+        && pulse_allowed(host, player)
     {
         fire(host, player, event.hand, hit.block, face_vector(hit.face));
+        if let Some(living) = host.living(player.entity()) {
+            let _ = living.start_using_item(&mut *host, event.hand);
+        }
     }
     Some(InteractionResult::Success)
 }
@@ -998,8 +1509,10 @@ pub(crate) fn add_upgrade(
         held_gadget(host, player).ok_or_else(|| "Hold a Mining Gadget first.".to_owned())?;
     let data = custom_data_of(&stack);
     let mut upgrades = read_upgrades(&data);
-    if name == "clear" {
+    let before = energy_of(&data);
+    let energy = if name == "clear" {
         upgrades.clear();
+        energy_after_extract(&upgrades, before)
     } else {
         // The table's insert rules (duplicate/unknown, silk/fortune cancel):
         // this harness command writes the same list the table would.
@@ -1010,12 +1523,14 @@ pub(crate) fn add_upgrade(
                 }
                 crate::runtime::InsertRefusal::Unknown => format!("{name} is not an upgrade."),
             })?;
-    }
+        energy_after_insert(name, &upgrades, before)
+    };
     // The chosen range never exceeds what the new size allows.
     let range = clamp_range(read_range(&data).min(max_range(&upgrades)));
     edit_held(host, player, |data| {
         write_upgrades(data, &upgrades);
         write_range(data, range);
+        apply_energy(data, energy);
     });
     Ok(format!(
         "Mining Gadget upgrades: {}, per block {}, range {range} of {}.",
@@ -1070,9 +1585,11 @@ pub(crate) fn table_insert(
         return Err(format!("You are not carrying upgrade_{name}."));
     }
     let range = clamp_range(read_range(&data).min(max_range(&next)));
+    let energy = energy_after_insert(name, &next, energy_of(&data));
     edit_held(host, player, |data| {
         write_upgrades(data, &next);
         write_range(data, range);
+        apply_energy(data, energy);
     });
     Ok(format!(
         "Modification Table: installed {name} from your inventory."
@@ -1095,9 +1612,11 @@ pub(crate) fn table_extract(
     let next = crate::runtime::apply_extract(&upgrades, name)
         .map_err(|_| format!("The gadget does not have {name}."))?;
     let range = clamp_range(read_range(&data).min(max_range(&next)));
+    let energy = energy_after_extract(&next, energy_of(&data));
     edit_held(host, player, |data| {
         write_upgrades(data, &next);
         write_range(data, range);
+        apply_energy(data, energy);
     });
     let card_id = format!("mininggadgets:upgrade_{name}");
     if let Some(key) = resolve_item_key(host, &card_id) {

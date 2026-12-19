@@ -13,15 +13,17 @@
 # Local-only until the maintainer approves publishing (ARCHITECTURE.md §8).
 id = "mininggadgets"
 name = "Mining Gadgets"
-version = "0.2.8"
-description = """A port of Mining Gadgets for Horizon, slice 1: the Mining Gadget, a laser that mines the
-block you aim at — or, with a size upgrade, the plane of the aimed face — and pays 200 FE plus every
-active upgrade's own price per block out of its 1,000,000 FE buffer. The charge is a real
+version = "0.2.17"
+description = """A port of Mining Gadgets for Horizon: the Mining Gadget, a laser that mines the block you aim
+at - or, with a size upgrade, the plane of the aimed face - and pays 200 FE plus every active
+upgrade's own price per block out of its 1,000,000 FE buffer. The charge is a real
 Capabilities.Energy.ITEM buffer, the drops are rolled with a gadget carrying the silk touch and
-fortune upgrades, a shot locks the gadget for the plane's dig time, and /mininggadgets reports the
-charge. Not yet ported: the held-use trigger, the renderblock ghost, the client beam/particles/sounds,
-the settings and filter screens, the Modification Table, and the magnet, freezing, light placer and
-void junk effects."""
+fortune upgrades, holding the button keeps mining after each block's dig countdown (a renderblock
+ghost stands over every counted cell in its exact state), and /mininggadgets reports the charge.
+The beam, the
+modification table with its filter and settings screens, and the magnet, freezing, light placer and
+void junk upgrades are in too. Still absent: the laser sound loop, particles, the first-person
+animation, the standalone settings screen, and the ghost's regrow animation."""
 authors = ["Direwolf20", "ErrorMikey", "AdLf0208"]
 # The content API: exact and checked. This package ships carried content beside its code, so the
 # capability is a real claim (three items are declared); it is also the one value the schema has.

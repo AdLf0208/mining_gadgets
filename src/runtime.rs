@@ -305,6 +305,320 @@ pub fn apply_extract(
         .collect())
 }
 
+/// The modification table menu's id.
+pub const TABLE_MENU: &str = "mininggadgets:modificationtable";
+
+/// Whether this menu's slot rules answer for a placement: slot 0 (the
+/// gadget slot) accepts only gadget items; every other slot keeps the
+/// game's own rules (`None`).
+pub fn menu_slot_accepts(menu: &str, slot: usize, item_is_gadget: bool) -> Option<bool> {
+    if menu != TABLE_MENU {
+        return None;
+    }
+    if slot == 0 {
+        Some(item_is_gadget)
+    } else if slot <= GHOST_SLOTS {
+        Some(!item_is_gadget)
+    } else {
+        None
+    }
+}
+
+/// The upgrade a shift-click should install, when the clicked stack is one
+/// of this mod's upgrade cards sitting in the player's side of the menu.
+/// The card's upgrade name, or `None` to leave the move to the game.
+pub fn quick_move_insert(container_slots: usize, slot: usize, stack_item: &str) -> Option<String> {
+    if slot < container_slots {
+        return None;
+    }
+    stack_item
+        .strip_prefix("mininggadgets:upgrade_")
+        .map(str::to_owned)
+}
+
+/// The table container's slot count: slot 0 is the gadget, slots
+/// 1..=30 are the filter ghost slots.
+pub const TABLE_SLOTS: usize = 31;
+
+/// How many filter ghost slots the table screen carries (upstream's
+/// filter handler size).
+pub const GHOST_SLOTS: usize = 30;
+
+/// A ghost slot holds one filter item, never a stack (upstream
+/// `GhostSlot.getMaxStackSize`).
+pub const GHOST_MAX_STACK: u32 = 1;
+
+/// The menu button id the table screen's Extract button sends.
+pub const EXTRACT_BUTTON_ID: i32 = 0;
+
+/// The menu button id the filter-mode toggle button sends.
+pub const TOGGLE_BUTTON_ID: i32 = 1;
+
+/// The menu button id the filter-clear button sends.
+pub const CLEAR_BUTTON_ID: i32 = 2;
+
+/// The Extract button's rect `[x, y, width, height]` in panel coordinates:
+/// in the button row under the gadget slot.
+pub const EXTRACT_BUTTON_RECT: [f32; 4] = [68.0, 148.0, 40.0, 12.0];
+
+/// The filter-mode toggle button's rect, right of Extract.
+pub const TOGGLE_BUTTON_RECT: [f32; 4] = [116.0, 148.0, 44.0, 12.0];
+
+/// The filter-clear button's rect, left of Extract.
+pub const CLEAR_BUTTON_RECT: [f32; 4] = [16.0, 148.0, 44.0, 12.0];
+
+/// The menu button id the settings Size button sends.
+pub const SIZE_BUTTON_ID: i32 = 3;
+
+/// The Size button's rect, centred under the button row: it cycles the
+/// mining range 1 -> 3 -> 5 ... wrapping at the maximum the installed
+/// size upgrades allow (upstream's size button).
+pub const SIZE_BUTTON_RECT: [f32; 4] = [61.0, 166.0, 54.0, 12.0];
+
+/// The menu button id base for the upgrade toggle squares: square `i`
+/// (for [`TOGGLEABLE_UPGRADES`]`[i]`) sends `TOGGLE_SQUARE_BASE + i`.
+pub const TOGGLE_SQUARE_BASE: i32 = 10;
+
+/// The upgrades with settings toggle squares, in upstream enum order
+/// (the toggleable subset: silk, fortune tiers, efficiency tiers).
+pub const TOGGLEABLE_UPGRADES: [&str; 9] = [
+    "silk",
+    "fortune_1",
+    "fortune_2",
+    "fortune_3",
+    "efficiency_1",
+    "efficiency_2",
+    "efficiency_3",
+    "efficiency_4",
+    "efficiency_5",
+];
+
+/// A toggle square's rect `[x, y, width, height]`: twelve across the
+/// panel in the row above the buttons, one per toggleable upgrade.
+pub fn toggle_square_rect(index: usize) -> [f32; 4] {
+    [8.0 + 13.0 * index as f32, 114.0, 12.0, 12.0]
+}
+
+/// The mining range after one Size-button press (upstream
+/// `MiningGadget.changeRange`): at the maximum it wraps to 1, below it
+/// steps up by 2 (1 -> 3 -> 5 ...), and a maximum of 1 stays 1.
+pub fn next_mining_range(current: i32, max: i32) -> i32 {
+    if max <= 1 || current >= max {
+        1
+    } else {
+        current + 2
+    }
+}
+
+/// One settings toggle press on the installed list (upstream
+/// `UpgradeTools.updateUpgrade`): the named entry's active flag flips,
+/// and pressing silk switches an active fortune entry off (pressing a
+/// fortune switches an active silk off) whether or not the pressed
+/// upgrade is installed.
+pub fn toggle_upgrade(upgrades: &[UpgradeEntry], name: &str) -> Vec<UpgradeEntry> {
+    let pressed_base = base_name(name);
+    upgrades
+        .iter()
+        .map(|entry| {
+            let mut active = entry.active;
+            if active
+                && ((base_name(&entry.name) == "fortune" && pressed_base == "silk")
+                    || (entry.name == "silk" && pressed_base == "fortune"))
+            {
+                active = false;
+            }
+            if entry.name == name {
+                active = !entry.active;
+            }
+            UpgradeEntry {
+                name: entry.name.clone(),
+                active,
+            }
+        })
+        .collect()
+}
+
+/// A toggle square's shaded state: 0 absent, 1 installed but inactive,
+/// 2 installed and active.
+pub fn upgrade_toggle_state(upgrades: &[UpgradeEntry], name: &str) -> i32 {
+    upgrades
+        .iter()
+        .find(|entry| entry.name == name)
+        .map_or(0, |entry| if entry.active { 2 } else { 1 })
+}
+
+/// The menu button id for a press at panel-relative GUI point `at`, over
+/// any of the screen's three drawn controls, or `None` elsewhere.
+pub fn table_button_at(at: [f32; 2]) -> Option<i32> {
+    let inside = |rect: [f32; 4]| {
+        let [x, y, width, height] = rect;
+        at[0] >= x && at[0] < x + width && at[1] >= y && at[1] < y + height
+    };
+    if inside(EXTRACT_BUTTON_RECT) {
+        return Some(EXTRACT_BUTTON_ID);
+    }
+    if inside(TOGGLE_BUTTON_RECT) {
+        return Some(TOGGLE_BUTTON_ID);
+    }
+    if inside(CLEAR_BUTTON_RECT) {
+        return Some(CLEAR_BUTTON_ID);
+    }
+    if inside(SIZE_BUTTON_RECT) {
+        return Some(SIZE_BUTTON_ID);
+    }
+    TOGGLEABLE_UPGRADES
+        .iter()
+        .enumerate()
+        .find_map(|(index, _)| {
+            inside(toggle_square_rect(index))
+                .then(|| TOGGLE_SQUARE_BASE + i32::try_from(index).unwrap_or(0))
+        })
+}
+
+/// The filter ids the ghost slots spell, in slot order with duplicates
+/// and empty slots dropped: what the gadget's filters component carries.
+pub fn ghost_filter_ids(ghosts: &[Option<String>]) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for ghost in ghosts.iter().flatten() {
+        if !ids.contains(ghost) {
+            ids.push(ghost.clone());
+        }
+    }
+    ids
+}
+
+/// The ghost slots a stored filter list starts from: the first
+/// [`GHOST_SLOTS`] ids in their slots, the rest empty.
+pub fn ghost_slots_from_filters(filters: &[String]) -> Vec<Option<String>> {
+    let mut slots: Vec<Option<String>> = filters
+        .iter()
+        .take(GHOST_SLOTS)
+        .cloned()
+        .map(Some)
+        .collect();
+    slots.resize(GHOST_SLOTS, None);
+    slots
+}
+
+/// The menu button id for a press at panel-relative GUI point `at`, or
+/// `None` when the point is on no drawn control of ours.
+pub fn extract_button_at(at: [f32; 2]) -> Option<i32> {
+    let [x, y, width, height] = EXTRACT_BUTTON_RECT;
+    (at[0] >= x && at[0] < x + width && at[1] >= y && at[1] < y + height)
+        .then_some(EXTRACT_BUTTON_ID)
+}
+
+/// The Extract button's centre in panel coordinates: the point a harness
+/// mouse click lands on.
+pub fn extract_button_center() -> [f32; 2] {
+    let [x, y, width, height] = EXTRACT_BUTTON_RECT;
+    [x + width / 2.0, y + height / 2.0]
+}
+
+/// The upgrade the Extract button removes: the most recently installed
+/// entry (upstream clicks a named card icon; this screen has the one
+/// button). `None` when nothing is installed.
+pub fn extract_target(upgrades: &[UpgradeEntry]) -> Option<String> {
+    upgrades.last().map(|entry| entry.name.clone())
+}
+
+/// The beam's outer colour (upstream's default laser colour, pure red).
+pub const BEAM_COLOR: u32 = 0xFFFF0000;
+
+/// The beam's core colour (upstream's default inner colour, white).
+pub const BEAM_CORE_COLOR: u32 = 0xFFFFFFFF;
+
+/// The beam line widths in screen pixels: outer glow and inner core.
+pub const BEAM_WIDTH: f32 = 4.0;
+
+/// The beam core's width in screen pixels.
+pub const BEAM_CORE_WIDTH: f32 = 2.0;
+
+/// The world point where a beam aimed at `block`'s `face` lands: the
+/// block centre stepped half a block along the face normal.
+pub fn beam_endpoint(block: [i32; 3], face: [i32; 3]) -> [f64; 3] {
+    [
+        f64::from(block[0]) + 0.5 + 0.5 * f64::from(face[0]),
+        f64::from(block[1]) + 0.5 + 0.5 * f64::from(face[1]),
+        f64::from(block[2]) + 0.5 + 0.5 * f64::from(face[2]),
+    ]
+}
+
+/// One held-use tick of dig accumulation: returns the new
+/// (target, ticks) and whether the countdown completed this tick.
+/// A changed target restarts the count at 1 (firing at once when the
+/// need is a single tick); no target clears the state.
+pub fn dig_step(
+    prev_target: Option<Pos>,
+    prev_ticks: u32,
+    target: Option<Pos>,
+    need: i32,
+) -> (Option<Pos>, u32, bool) {
+    let Some(target) = target else {
+        return (None, 0, false);
+    };
+    let ticks = if prev_target == Some(target) {
+        prev_ticks + 1
+    } else {
+        1
+    };
+    if i32::try_from(ticks).unwrap_or(i32::MAX) >= need {
+        (Some(target), 0, true)
+    } else {
+        (Some(target), ticks, false)
+    }
+}
+
+/// Whether the beam draws for a held item and a crosshair hit: only
+/// a held gadget aimed at a block draws, landing on that block's face.
+pub fn beam_target(held_is_gadget: bool, hit: Option<([i32; 3], [i32; 3])>) -> Option<[f64; 3]> {
+    (held_is_gadget && hit.is_some()).then(|| {
+        let (block, face) = hit.expect("hit checked above");
+        beam_endpoint(block, face)
+    })
+}
+
+/// Half the beam quad's width in blocks (upstream's beam thickness is
+/// of this order; the exact flicker/texture scroll is not carried).
+pub const BEAM_HALF_WIDTH: f64 = 0.045;
+
+/// The view basis for a Minecraft yaw/pitch in degrees: forward, right
+/// and up unit vectors (yaw 0 faces +Z/south, pitch positive looks down).
+pub fn view_axes(yaw_deg: f32, pitch_deg: f32) -> ([f64; 3], [f64; 3], [f64; 3]) {
+    let yaw = f64::from(yaw_deg).to_radians();
+    let pitch = f64::from(pitch_deg).to_radians();
+    let forward = [
+        -yaw.sin() * pitch.cos(),
+        -pitch.sin(),
+        yaw.cos() * pitch.cos(),
+    ];
+    let right = [-yaw.cos(), 0.0, -yaw.sin()];
+    let up = [
+        right[1] * forward[2] - right[2] * forward[1],
+        right[2] * forward[0] - right[0] * forward[2],
+        right[0] * forward[1] - right[1] * forward[0],
+    ];
+    (forward, right, up)
+}
+
+/// One beam ribbon quad's corners: `from`/`to` stepped half-width along
+/// `axis` both ways (from-axis, from+axis, to+axis, to-axis).
+pub fn beam_quad_corners(from: [f64; 3], to: [f64; 3], axis: [f64; 3], half: f64) -> [[f64; 3]; 4] {
+    let step = |point: [f64; 3], sign: f64| {
+        [
+            point[0] + sign * half * axis[0],
+            point[1] + sign * half * axis[1],
+            point[2] + sign * half * axis[2],
+        ]
+    };
+    [
+        step(from, -1.0),
+        step(from, 1.0),
+        step(to, 1.0),
+        step(to, -1.0),
+    ]
+}
+
 /// The route for one break: void is the outer gate (a disallowed break
 /// drops nothing, magnet included), magnet routes inside it.
 pub fn drop_route(void_active: bool, magnet_active: bool, allowed: bool) -> DropRoute {
@@ -547,6 +861,30 @@ pub fn capacity(upgrades: &[UpgradeEntry]) -> i32 {
     }
 }
 
+/// The stored energy after `inserted` joins the list: upstream's
+/// `EnergyStorageItemstack.updatedMaxEnergy` clamps the stored charge to the
+/// new capacity, and inserting the creative battery then fills the buffer
+/// outright (`ModificationTableCommands.insertButton` lines 62-63).
+///
+/// Only the inserted card fills: a creative battery already installed does
+/// not top the buffer up when another card is inserted (upstream's branch is
+/// the inserted battery card's own).
+pub fn energy_after_insert(inserted: &str, upgrades: &[UpgradeEntry], before: i32) -> i32 {
+    let cap = capacity(upgrades);
+    let held = before.clamp(0, cap);
+    if base_name(inserted) == "battery" && tier(upgrades, "battery_1") == 4 {
+        cap
+    } else {
+        held
+    }
+}
+
+/// The stored energy after an upgrade is removed (or the list cleared): the
+/// same clamp to the smaller capacity, with no fill (`updatedMaxEnergy`).
+pub fn energy_after_extract(upgrades: &[UpgradeEntry], before: i32) -> i32 {
+    before.clamp(0, capacity(upgrades))
+}
+
 /// The bar damage within the item's fixed `max_damage` (1,000,000): the missing
 /// share of `capacity`, as upstream's bar ratio `stored/max` reads. At the base
 /// capacity this is [`bar_damage`].
@@ -609,6 +947,150 @@ pub fn known_upgrade(name: &str) -> bool {
     }
     tier.parse::<u32>()
         .is_ok_and(|tier| (1..=highest).contains(&tier))
+}
+
+/// The ghost's crack stage: 0 when the countdown starts, rising to 9 just
+/// before the block breaks (vanilla's `destroy_stage_0..9` overlay).
+pub fn ghost_stage(ticks: u32, need: i32) -> u8 {
+    let Ok(need) = u32::try_from(need) else {
+        return 9;
+    };
+    if need <= 1 {
+        return 9;
+    }
+    let stage = u64::from(ticks) * 10 / u64::from(need);
+    u8::try_from(stage).map_or(9, |stage| stage.min(9))
+}
+
+/// Whether the ghost stands over the aimed cell on this held tick: a
+/// countdown is running and the block takes more than the first tick.
+pub fn ghost_shown(ticks: u32, need: i32) -> bool {
+    ticks > 0 && need > 1
+}
+
+/// The full-face UV rectangle a crack quad maps: a sprite is 16 texels a side.
+pub const GHOST_UV: [f32; 4] = [0.0, 0.0, 16.0, 16.0];
+
+/// One face of the ghost cube for the crack overlay, inset by `inset`: the
+/// six faces of the unit cube in the engine's face order (down, up, north,
+/// south, west, east), each face's corners in a cyclic order around it.
+pub fn ghost_faces(inset: f32) -> [[[f32; 3]; 4]; 6] {
+    let lo = inset;
+    let hi = 1.0 - inset;
+    // Per face: (normal axis, plane, first other axis, second other axis).
+    let faces = [
+        (1, lo, 0, 2), // down
+        (1, hi, 0, 2), // up
+        (2, lo, 0, 1), // north
+        (2, hi, 0, 1), // south
+        (0, lo, 1, 2), // west
+        (0, hi, 1, 2), // east
+    ];
+    let mut out = [[[0.0_f32; 3]; 4]; 6];
+    for (index, (axis, plane, first, second)) in faces.into_iter().enumerate() {
+        let mut corner = |position: usize, u: f32, v: f32| {
+            let mut point = [0.0_f32; 3];
+            point[axis] = plane;
+            point[first] = u;
+            point[second] = v;
+            out[index][position] = point;
+        };
+        corner(0, lo, hi);
+        corner(1, lo, lo);
+        corner(2, hi, lo);
+        corner(3, hi, hi);
+    }
+    out
+}
+
+/// The parts of a canonical block state text (`/setblock`'s form, what
+/// `Host::block_state_string` writes): the block id and its properties in
+/// order. `minecraft:oak_log[axis=x]` reads as the id and one property; a
+/// text with no properties reads as the id alone with an empty list. None
+/// for an empty id, a missing bracket or `=`, or an empty name or value.
+pub fn state_text_parts(text: &str) -> Option<(&str, Vec<(&str, &str)>)> {
+    let (id, rest) = match text.split_once('[') {
+        Some((id, rest)) => (id, Some(rest)),
+        None => (text, None),
+    };
+    if id.is_empty() {
+        return None;
+    }
+    let mut properties = Vec::new();
+    if let Some(rest) = rest {
+        let inner = rest.strip_suffix(']')?;
+        if inner.contains('[') {
+            return None;
+        }
+        for pair in inner.split(',') {
+            let (name, value) = pair.split_once('=')?;
+            if name.is_empty() || value.is_empty() {
+                return None;
+            }
+            properties.push((name, value));
+        }
+    }
+    Some((id, properties))
+}
+
+/// The scale the ghost is drawn at for a crack stage: upstream's ghost
+/// shrinks as its countdown runs, from full size at stage 0 to half at stage
+/// 9, and regrows to full when the countdown resets.
+pub fn ghost_scale(stage: u8) -> f32 {
+    let stage = f32::from(stage.min(9));
+    1.0 - 0.5 * (stage / 9.0)
+}
+
+/// Which standing ghosts to take back when the held plane changes: every
+/// cell of `standing` the `plane` no longer holds, in the order given.
+/// Cells both sets hold stay standing (they are restaged instead).
+pub fn ghosts_to_restore(standing: &[Pos], plane: &[Pos]) -> Vec<Pos> {
+    standing
+        .iter()
+        .copied()
+        .filter(|cell| !plane.contains(cell))
+        .collect()
+}
+
+/// The ghost cube's outline for the frame draw: each of the twelve edges as
+/// two crossed ribbons of half-width `half`, so the frame shows from any
+/// side, on the cube inset by `inset`. Each quad's corners run in a cyclic
+/// order around it.
+pub fn ghost_edge_quads(inset: f32, half: f32) -> Vec<[[f32; 3]; 4]> {
+    let lo = inset;
+    let hi = 1.0 - inset;
+    let mut quads = Vec::with_capacity(24);
+    for axis in 0..3 {
+        let (first, second) = match axis {
+            0 => (1, 2),
+            1 => (0, 2),
+            _ => (0, 1),
+        };
+        for a in [lo, hi] {
+            for b in [lo, hi] {
+                let mut start = [0.0_f32; 3];
+                let mut end = [0.0_f32; 3];
+                start[axis] = lo;
+                end[axis] = hi;
+                start[first] = a;
+                start[second] = b;
+                end[first] = a;
+                end[second] = b;
+                for ribbon in [first, second] {
+                    let mut quad = [[0.0_f32; 3]; 4];
+                    for (corner, (point, sign)) in
+                        quad.iter_mut()
+                            .zip([(start, -1.0), (start, 1.0), (end, 1.0), (end, -1.0)])
+                    {
+                        *corner = point;
+                        corner[ribbon] += sign * half;
+                    }
+                    quads.push(quad);
+                }
+            }
+        }
+    }
+    quads
 }
 
 #[cfg(test)]
@@ -868,6 +1350,54 @@ mod tests {
         assert_eq!(capacity(&upgrades(&["battery_2"])), 5_000_000);
         assert_eq!(capacity(&upgrades(&["battery_3"])), 10_000_000);
         assert_eq!(capacity(&upgrades(&["battery_creative"])), i32::MAX);
+    }
+
+    #[test]
+    fn inserting_the_creative_battery_fills_the_buffer() {
+        // ModificationTableCommands.insertButton: updatedMaxEnergy, then for
+        // the creative tier receiveEnergy(max - stored) - the buffer is full.
+        assert_eq!(
+            energy_after_insert("battery_creative", &upgrades(&["battery_creative"]), 10_000),
+            i32::MAX
+        );
+        assert_eq!(
+            energy_after_insert("battery_creative", &upgrades(&["battery_creative"]), 0),
+            i32::MAX
+        );
+        // A plain battery only clamps the stored charge to its capacity.
+        assert_eq!(
+            energy_after_insert("battery_1", &upgrades(&["battery_1"]), 10_000),
+            10_000
+        );
+        assert_eq!(
+            energy_after_insert("battery_1", &upgrades(&["battery_1"]), 2_500_000),
+            2_000_000
+        );
+        assert_eq!(
+            energy_after_insert("silk", &upgrades(&["silk"]), 2_500_000),
+            1_000_000
+        );
+        // Only the inserted card fills: with a creative battery already
+        // installed, a drained buffer stays drained when another card goes in.
+        assert_eq!(
+            energy_after_insert("silk", &upgrades(&["battery_creative", "silk"]), 10_000),
+            10_000
+        );
+    }
+
+    #[test]
+    fn removing_a_battery_clamps_the_buffer_to_the_restored_capacity() {
+        assert_eq!(energy_after_extract(&[], i32::MAX), 1_000_000);
+        assert_eq!(energy_after_extract(&[], 10_000), 10_000);
+        assert_eq!(
+            energy_after_extract(&upgrades(&["battery_2"]), 1_500_000),
+            1_500_000
+        );
+        assert_eq!(
+            energy_after_extract(&upgrades(&["battery_2"]), 6_000_000),
+            5_000_000
+        );
+        assert_eq!(energy_after_extract(&[], 0), 0);
     }
 
     #[test]
@@ -1153,6 +1683,220 @@ mod tests {
     }
 
     #[test]
+    fn the_table_slot_zero_accepts_only_gadgets() {
+        assert_eq!(menu_slot_accepts(TABLE_MENU, 0, true), Some(true));
+        assert_eq!(menu_slot_accepts(TABLE_MENU, 0, false), Some(false));
+        // Ghost slots 1..=30 take anything but a gadget (upstream
+        // GhostSlot.mayPlace); player-inventory backing slots past the
+        // container keep the game's own rules.
+        assert_eq!(menu_slot_accepts(TABLE_MENU, 1, false), Some(true));
+        assert_eq!(menu_slot_accepts(TABLE_MENU, 30, true), Some(false));
+        assert_eq!(menu_slot_accepts(TABLE_MENU, 31, false), None);
+        assert_eq!(menu_slot_accepts(TABLE_MENU, 40, true), None);
+        // Other menus are not ours to rule on.
+        assert_eq!(menu_slot_accepts("minecraft:generic_9x3", 0, false), None);
+    }
+
+    #[test]
+    fn the_three_button_row_maps_each_control() {
+        assert_eq!(table_button_at([88.0, 154.0]), Some(EXTRACT_BUTTON_ID));
+        assert_eq!(table_button_at([138.0, 154.0]), Some(TOGGLE_BUTTON_ID));
+        assert_eq!(table_button_at([38.0, 154.0]), Some(CLEAR_BUTTON_ID));
+        assert_eq!(table_button_at([88.0, 172.0]), Some(SIZE_BUTTON_ID));
+        // Toggle squares: silk first, fortune_1 second, gaps between
+        // squares send nothing.
+        assert_eq!(table_button_at([14.0, 120.0]), Some(TOGGLE_SQUARE_BASE));
+        assert_eq!(table_button_at([27.0, 120.0]), Some(TOGGLE_SQUARE_BASE + 1));
+        assert_eq!(table_button_at([20.5, 120.0]), None);
+        // Gadget slot, a ghost slot and dead panel space send nothing.
+        assert_eq!(table_button_at([88.0, 98.0]), None);
+        assert_eq!(table_button_at([20.0, 24.0]), None);
+        assert_eq!(table_button_at([0.0, 0.0]), None);
+    }
+
+    #[test]
+    fn the_size_button_cycles_odd_ranges_and_wraps() {
+        assert_eq!(next_mining_range(1, 1), 1);
+        assert_eq!(next_mining_range(1, 3), 3);
+        assert_eq!(next_mining_range(3, 3), 1);
+        assert_eq!(next_mining_range(1, 5), 3);
+        assert_eq!(next_mining_range(3, 5), 5);
+        assert_eq!(next_mining_range(5, 5), 1);
+    }
+
+    #[test]
+    fn a_toggle_press_flips_and_silk_fortune_switch_each_other_off() {
+        let on = upgrades(&["fortune_1"]);
+        assert!(!toggle_upgrade(&on, "fortune_1")[0].active);
+        let off = vec![UpgradeEntry {
+            name: "fortune_1".to_owned(),
+            active: false,
+        }];
+        assert!(toggle_upgrade(&off, "fortune_1")[0].active);
+        // Pressing silk switches an active fortune off (even though the
+        // flip itself targets silk, present or not).
+        let both = upgrades(&["silk", "fortune_1"]);
+        let pressed = toggle_upgrade(&both, "silk");
+        assert!(!pressed[0].active);
+        assert!(!pressed[1].active);
+        // Pressing a fortune switches an active silk off.
+        let both = upgrades(&["silk", "fortune_2"]);
+        let pressed = toggle_upgrade(&both, "fortune_2");
+        assert!(!pressed[0].active);
+        assert!(!pressed[1].active);
+        // An unrelated press leaves an active fortune alone.
+        let kept = toggle_upgrade(&on, "magnet");
+        assert!(kept[0].active);
+        // Toggle square states: absent / inactive / active.
+        assert_eq!(upgrade_toggle_state(&on, "silk"), 0);
+        assert_eq!(upgrade_toggle_state(&off, "fortune_1"), 1);
+        assert_eq!(upgrade_toggle_state(&on, "fortune_1"), 2);
+    }
+
+    #[test]
+    fn ghost_slots_spell_the_filter_list_in_order() {
+        let ghosts = vec![
+            Some("minecraft:cobblestone".to_owned()),
+            None,
+            Some("minecraft:cobblestone".to_owned()),
+            Some("minecraft:stone".to_owned()),
+        ];
+        assert_eq!(
+            ghost_filter_ids(&ghosts),
+            vec![
+                "minecraft:cobblestone".to_owned(),
+                "minecraft:stone".to_owned()
+            ]
+        );
+        assert_eq!(ghost_filter_ids(&[None, None]), Vec::<String>::new());
+        let slots = ghost_slots_from_filters(&["minecraft:cobblestone".to_owned()]);
+        assert_eq!(slots.len(), GHOST_SLOTS);
+        assert_eq!(slots[0].as_deref(), Some("minecraft:cobblestone"));
+        assert_eq!(slots[1], None);
+        assert_eq!(slots[GHOST_SLOTS - 1], None);
+        let many: Vec<String> = (0..40).map(|i| format!("item_{i}")).collect();
+        assert_eq!(ghost_slots_from_filters(&many).len(), GHOST_SLOTS);
+    }
+
+    #[test]
+    fn shift_clicking_a_card_in_the_player_side_names_its_upgrade() {
+        assert_eq!(
+            quick_move_insert(1, 5, "mininggadgets:upgrade_magnet").as_deref(),
+            Some("magnet")
+        );
+        assert_eq!(
+            quick_move_insert(1, 36, "mininggadgets:upgrade_battery_1").as_deref(),
+            Some("battery_1")
+        );
+        // The container's own slot, non-cards and other mods' cards move
+        // as the game routes them.
+        assert_eq!(
+            quick_move_insert(1, 0, "mininggadgets:upgrade_magnet"),
+            None
+        );
+        assert_eq!(quick_move_insert(1, 5, "minecraft:stone"), None);
+        assert_eq!(quick_move_insert(1, 5, "mininggadgets:mininggadget"), None);
+        assert_eq!(quick_move_insert(1, 5, "other:upgrade_magnet"), None);
+    }
+
+    #[test]
+    fn only_the_extract_button_square_sends_the_extract_id() {
+        assert_eq!(extract_button_at([88.0, 154.0]), Some(EXTRACT_BUTTON_ID));
+        assert_eq!(extract_button_at([68.0, 148.0]), Some(EXTRACT_BUTTON_ID));
+        assert_eq!(extract_button_at([107.9, 159.9]), Some(EXTRACT_BUTTON_ID));
+        // The gadget slot above, the inventory label row and the panel
+        // corners are not the button.
+        assert_eq!(extract_button_at([88.0, 98.0]), None);
+        assert_eq!(extract_button_at([88.0, 166.0]), None);
+        assert_eq!(extract_button_at([0.0, 0.0]), None);
+        assert_eq!(extract_button_center(), [88.0, 154.0]);
+    }
+
+    #[test]
+    fn the_extract_button_targets_the_most_recent_upgrade() {
+        assert_eq!(extract_target(&[]), None);
+        let one = vec![UpgradeEntry {
+            name: "magnet".to_owned(),
+            active: true,
+        }];
+        assert_eq!(extract_target(&one).as_deref(), Some("magnet"));
+        // Most recent wins, exact name kept even when switched off.
+        let two = vec![
+            UpgradeEntry {
+                name: "fortune_1".to_owned(),
+                active: true,
+            },
+            UpgradeEntry {
+                name: "silk".to_owned(),
+                active: false,
+            },
+        ];
+        assert_eq!(extract_target(&two).as_deref(), Some("silk"));
+    }
+
+    #[test]
+    fn the_beam_lands_on_the_aimed_face_and_only_for_a_gadget() {
+        assert_eq!(
+            beam_endpoint([202, 101, 0], [-1, 0, 0]),
+            [202.0, 101.5, 0.5]
+        );
+        assert_eq!(beam_endpoint([202, 101, 0], [0, 1, 0]), [202.5, 102.0, 0.5]);
+        assert_eq!(
+            beam_endpoint([202, 101, 0], [0, 0, -1]),
+            [202.5, 101.5, 0.0]
+        );
+        assert_eq!(
+            beam_target(true, Some(([202, 101, 0], [-1, 0, 0]))),
+            Some([202.0, 101.5, 0.5])
+        );
+        assert_eq!(beam_target(false, Some(([202, 101, 0], [-1, 0, 0]))), None);
+        assert_eq!(beam_target(true, None), None);
+        assert_eq!(BEAM_COLOR, 0xFFFF0000);
+        assert_eq!(BEAM_CORE_COLOR, 0xFFFFFFFF);
+    }
+
+    #[test]
+    fn view_axes_follow_minecraft_yaw_pitch() {
+        let near = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9);
+        let (f, r, u) = view_axes(0.0, 0.0);
+        assert!(near(f, [0.0, 0.0, 1.0]) && near(r, [-1.0, 0.0, 0.0]) && near(u, [0.0, 1.0, 0.0]));
+        let (f, r, u) = view_axes(90.0, 0.0);
+        assert!(near(f, [-1.0, 0.0, 0.0]) && near(r, [0.0, 0.0, -1.0]) && near(u, [0.0, 1.0, 0.0]));
+        let (f, r, u) = view_axes(0.0, 90.0);
+        assert!(near(f, [0.0, -1.0, 0.0]) && near(r, [-1.0, 0.0, 0.0]) && near(u, [0.0, 0.0, 1.0]));
+    }
+
+    #[test]
+    fn beam_quad_corners_step_along_the_axis() {
+        assert_eq!(
+            beam_quad_corners([0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.5),
+            [
+                [0.0, -0.5, 0.0],
+                [0.0, 0.5, 0.0],
+                [2.0, 0.5, 0.0],
+                [2.0, -0.5, 0.0]
+            ]
+        );
+    }
+
+    #[test]
+    fn dig_ticks_accumulate_per_target_until_the_countdown() {
+        let a = [202, 101, 0];
+        let b = [203, 101, 0];
+        // First sight of a target counts 1 and does not fire at need 6.
+        assert_eq!(dig_step(None, 0, Some(a), 6), (Some(a), 1, false));
+        // Same target accumulates.
+        assert_eq!(dig_step(Some(a), 1, Some(a), 6), (Some(a), 2, false));
+        assert_eq!(dig_step(Some(a), 5, Some(a), 6), (Some(a), 0, true));
+        // A changed target restarts, even mid-countdown.
+        assert_eq!(dig_step(Some(a), 5, Some(b), 6), (Some(b), 1, false));
+        // No target clears without firing.
+        assert_eq!(dig_step(Some(a), 5, None, 6), (None, 0, false));
+        // A one-tick need (soft block) fires on first sight.
+        assert_eq!(dig_step(None, 0, Some(a), 1), (Some(a), 0, true));
+    }
+
+    #[test]
     fn an_inactive_battery_leaves_the_base_capacity() {
         let off = vec![UpgradeEntry {
             name: "battery_1".to_owned(),
@@ -1228,6 +1972,194 @@ mod tests {
         }
         for name in ["bogus", "size_4", "fortune", "efficiency_6", "silk_1", ""] {
             assert!(!known_upgrade(name), "{name} is not an upgrade");
+        }
+    }
+
+    #[test]
+    fn ghost_stage_climbs_from_zero_to_nine() {
+        assert_eq!(ghost_stage(0, 187), 0);
+        assert_eq!(ghost_stage(1, 187), 0);
+        assert_eq!(ghost_stage(94, 187), 5);
+        assert_eq!(ghost_stage(186, 187), 9);
+        // The stage caps at the last crack frame, never indexes past it.
+        assert_eq!(ghost_stage(187, 187), 9);
+        // A single-tick need has no room to climb: it is already at the end.
+        assert_eq!(ghost_stage(1, 1), 9);
+        // No countdown at all never divides by zero.
+        assert_eq!(ghost_stage(5, 0), 9);
+    }
+
+    #[test]
+    fn ghost_shown_only_on_a_running_multi_tick_countdown() {
+        assert!(!ghost_shown(0, 187), "no countdown yet");
+        assert!(ghost_shown(1, 187), "the first held tick shows it");
+        assert!(!ghost_shown(1, 1), "a one-tick block breaks before a ghost");
+        assert!(!ghost_shown(1, 0), "no need, no ghost");
+    }
+
+    #[test]
+    fn ghost_faces_are_six_inset_unit_faces_in_the_engines_order() {
+        let inset = 0.002_f32;
+        let lo = inset;
+        let hi = 1.0 - inset;
+        let faces = ghost_faces(inset);
+        assert_eq!(faces.len(), 6);
+        // Down and up lie on the y axis, north/south on z, west/east on x.
+        const AXES: [usize; 6] = [1, 1, 2, 2, 0, 0];
+        for (index, face) in faces.iter().enumerate() {
+            let axis = AXES[index];
+            let plane = if index % 2 == 0 { lo } else { hi };
+            for corner in face {
+                assert_eq!(corner[axis], plane, "face {index} corner {corner:?}");
+                for other in 0..3 {
+                    if other != axis {
+                        assert!(
+                            corner[other] == lo || corner[other] == hi,
+                            "face {index} corner {corner:?} is not on the inset square"
+                        );
+                    }
+                }
+            }
+            // Four distinct corners: a real quad, not a line or a point.
+            for i in 0..4 {
+                for j in (i + 1)..4 {
+                    assert_ne!(face[i], face[j], "face {index} repeats a corner");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ghost_scale_shrinks_with_the_stage_and_never_vanishes() {
+        assert!(
+            (ghost_scale(0) - 1.0).abs() < f32::EPSILON,
+            "a fresh ghost is full size"
+        );
+        assert!(
+            (ghost_scale(9) - 0.5).abs() < f32::EPSILON,
+            "the last stage is half size"
+        );
+        let mut last = 1.0;
+        for stage in 0..=9_u8 {
+            let scale = ghost_scale(stage);
+            assert!(scale <= last, "stage {stage} does not shrink");
+            assert!(scale > 0.0, "stage {stage} vanished");
+            last = scale;
+        }
+        // A stage past the last crack frame reads as the last frame.
+        assert_eq!(ghost_scale(250), ghost_scale(9));
+    }
+
+    #[test]
+    fn ghosts_to_restore_drops_only_cells_that_left_the_plane() {
+        let standing = [[0, 0, 0], [1, 0, 0], [2, 0, 0]];
+        let plane = [[1, 0, 0], [2, 0, 0], [3, 0, 0]];
+        assert_eq!(ghosts_to_restore(&standing, &plane), vec![[0, 0, 0]]);
+        assert_eq!(
+            ghosts_to_restore(&standing, &standing),
+            Vec::<Pos>::new(),
+            "the same plane keeps every ghost"
+        );
+        assert_eq!(
+            ghosts_to_restore(&standing, &[]),
+            standing.to_vec(),
+            "a cleared plane takes every ghost back"
+        );
+        assert_eq!(
+            ghosts_to_restore(&[], &plane),
+            Vec::<Pos>::new(),
+            "nothing stands"
+        );
+    }
+
+    #[test]
+    fn state_text_parts_reads_the_canonical_form() {
+        assert_eq!(
+            state_text_parts("minecraft:stone"),
+            Some(("minecraft:stone", Vec::new())),
+            "a block with no properties is its id alone"
+        );
+        assert_eq!(
+            state_text_parts("minecraft:oak_log[axis=x]"),
+            Some(("minecraft:oak_log", vec![("axis", "x")]))
+        );
+        assert_eq!(
+            state_text_parts("minecraft:oak_stairs[facing=east,half=bottom,shape=straight]"),
+            Some((
+                "minecraft:oak_stairs",
+                vec![
+                    ("facing", "east"),
+                    ("half", "bottom"),
+                    ("shape", "straight")
+                ]
+            )),
+            "every property in the text's order"
+        );
+        assert_eq!(
+            state_text_parts("mininggadgets:renderblock"),
+            Some(("mininggadgets:renderblock", Vec::new()))
+        );
+    }
+
+    #[test]
+    fn state_text_parts_refuses_a_malformed_text() {
+        assert_eq!(state_text_parts(""), None, "no id");
+        assert_eq!(state_text_parts("[axis=x]"), None, "an empty id");
+        assert_eq!(
+            state_text_parts("minecraft:oak_log["),
+            None,
+            "no closing bracket"
+        );
+        assert_eq!(
+            state_text_parts("minecraft:oak_log[axis]"),
+            None,
+            "no value"
+        );
+        assert_eq!(
+            state_text_parts("minecraft:oak_log[axis=]"),
+            None,
+            "an empty value"
+        );
+        assert_eq!(
+            state_text_parts("minecraft:oak_log[=x]"),
+            None,
+            "an empty name"
+        );
+        assert_eq!(
+            state_text_parts("minecraft:oak_log[axis=x,]"),
+            None,
+            "a trailing comma"
+        );
+        assert_eq!(
+            state_text_parts("minecraft:oak_log[axis=x]tail"),
+            None,
+            "text after the bracket"
+        );
+    }
+
+    #[test]
+    fn ghost_edge_quads_are_twentyfour_crossed_ribbons() {
+        let inset = 0.002_f32;
+        let half = 0.01_f32;
+        let quads = ghost_edge_quads(inset, half);
+        assert_eq!(quads.len(), 24, "twelve edges, two ribbons each");
+        for quad in &quads {
+            // A ribbon is planar: one coordinate is equal at all four corners.
+            let planar = (0..3).any(|axis| quad.iter().all(|corner| corner[axis] == quad[0][axis]));
+            assert!(planar, "quad {quad:?} is not planar");
+            for corner in quad {
+                for value in corner {
+                    assert!(
+                        (inset - half..=1.0 - inset + half).contains(value),
+                        "corner {corner:?} leaves the cube"
+                    );
+                }
+            }
+            for i in 0..4 {
+                for j in (i + 1)..4 {
+                    assert_ne!(quad[i], quad[j], "quad {quad:?} repeats a corner");
+                }
+            }
         }
     }
 }

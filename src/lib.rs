@@ -14,14 +14,17 @@
 //! no successor: one `.hmod` carries the content and the code, which is what
 //! that helper existed to work around.
 mod gadget;
+mod ghost;
+mod table;
 
 pub mod runtime;
 
 use mod_api::{
     self, BlockDropsEvent, ClientHost, Command, CommandArgumentValue, CommandSource,
-    ComponentTypesEvent, Flow, Hooks, HostSide, InteractionResult, ItemPart, LevelHost,
+    ComponentTypesEvent, Flow, Hand, Hooks, HostSide, InteractionResult, ItemPart, LevelHost,
     RegisterCommandsEvent, Registrar, RegistrationContext, RightClickBlockEvent,
-    RunModCommandEvent, ServerHost, ServerTickEvent, Text, TooltipEvent, UseItemEvent,
+    RunModCommandEvent, ServerHost, ServerTickEvent, SubmitCustomGeometryEvent, Text, TooltipEvent,
+    UseItemEvent, WorldDepth,
 };
 
 #[derive(Default)]
@@ -35,7 +38,7 @@ impl Hooks for Mod {
     /// The retired bundle answered `item_energy_buffer` out of a shared output for
     /// every item the game asked about; a declaration is keyed by the item, so a
     /// foreign item cannot be given a buffer by mistake.
-    fn register(&self, registrar: &mut dyn Registrar, _context: &RegistrationContext) {
+    fn register(&self, registrar: &mut dyn Registrar, context: &RegistrationContext) {
         let mut keys = Vec::with_capacity(gadget::GADGETS.len());
         for id in gadget::GADGETS {
             // Bind the key first: `item_part(registrar.item_key(..), ..)` is two
@@ -47,6 +50,24 @@ impl Hooks for Mod {
         // The magnet route in `block_drops` recognises the gadget tool by key:
         // that hook's level host answers no item-id reads.
         gadget::remember_gadget_keys(keys);
+        // The Modification Table: a one-slot (gadget) container block with
+        // its menu. The type is declared before the Part attaches to it,
+        // and a refusal is reported rather than ignored (disenchanting_table
+        // pattern at this pin).
+        let block = registrar.block_key("mininggadgets:modificationtable");
+        registrar.block_container(&block, table::container());
+        let kind = table::declare(registrar);
+        if let Err(error) = registrar.block_entity_part(&kind, table::TablePart) {
+            context.refuse(&error.to_string());
+        }
+        registrar.block_part(block, table::TableClickPart);
+        registrar.menu_part(crate::runtime::TABLE_MENU, table::MenuRulesPart);
+        // The renderblock ghost: the stand-in block entity the held
+        // countdown leaves over its cell (its draw, payload and regrow).
+        let ghost_kind = ghost::declare(registrar);
+        if let Err(error) = registrar.block_entity_part(&ghost_kind, ghost::GhostPart) {
+            context.refuse(&error.to_string());
+        }
         for id in gadget::GADGETS {
             registrar.item_capability(&mod_api::ITEM_ENERGY, id, |_, place| {
                 Some(Box::new(gadget::GadgetEnergy::new(place.clone())))
@@ -75,9 +96,111 @@ impl Hooks for Mod {
         Flow::Continue
     }
 
-    /// Give the magnet-routed drops queued by `block_drops` to their players.
+    /// Give the magnet-routed drops queued by `block_drops` to their players,
+    /// and age the renderblock ghosts (one left idle regrows).
     fn server_tick(&self, host: &mut dyn ServerHost, _event: &mut ServerTickEvent<'_>) {
         gadget::drain_magnet(host);
+        gadget::sweep_ghosts(host);
+    }
+
+    /// The laser beam: while a gadget is held and the crosshair rests
+    /// on a block within beam range, draw the outer (red) and core
+    /// (white) quads from the muzzle to that face (upstream's default
+    /// laser colours). Gated on aim, not on the use tick: the client
+    /// in-use state does not survive the harness's serialized hold
+    /// (measured run 49637684562: held=false in every trace sample
+    /// during a background hold) — recorded deviation, the held-use
+    /// mechanics themselves are proven server-side in phase X.
+    fn submit_custom_geometry(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut SubmitCustomGeometryEvent<'_>,
+    ) {
+        let held_stack = [Hand::Main, Hand::Off]
+            .into_iter()
+            .find_map(|hand| host.local_held_stack(hand));
+        let held_id = held_stack.as_ref().map(|stack| stack.item().id(&*host));
+        let held = held_id.as_ref().is_some_and(|id| gadget::is_gadget(id));
+        let player = host.local_player();
+        let camera_entity = host.camera_entity();
+        let pick_with = |entity: mod_api::EntityRef| {
+            entity
+                .pick(&*host, f64::from(runtime::MIN_BEAM_RANGE))
+                .filter(|hit| !hit.miss)
+                .map(|hit| (hit.block, gadget::face_vector(hit.face)))
+        };
+        let hit = player
+            .and_then(|player| pick_with(player.entity()))
+            .or_else(|| camera_entity.and_then(pick_with));
+        let end = runtime::beam_target(held, hit);
+        let trace = std::env::var_os("MG_BEAM_TRACE").is_some() && event.view.game_time % 20 == 0;
+        if trace {
+            use std::io::Write as _;
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("/tmp/opencode/mg-beam-trace.log")
+            {
+                let _ = writeln!(
+                    file,
+                    "[mg-beam] held={held} held_id={held_id:?} player={} camera={} hit={hit:?} end={end:?} eye={:?}",
+                    player.is_some(),
+                    camera_entity.is_some(),
+                    event.view.camera,
+                );
+            }
+        }
+        let Some(end) = end else {
+            return;
+        };
+        let eye = event.view.camera;
+        let Some(camera) = host.camera() else {
+            return;
+        };
+        let (forward, right, up) = runtime::view_axes(camera.yaw, camera.pitch);
+        // Muzzle point: a touch forward, right and down from the eye, as
+        // upstream shifts its laser origin toward the gadget in hand.
+        let step = |base: [f64; 3], axis: [f64; 3], amount: f64| {
+            [
+                base[0] + amount * axis[0],
+                base[1] + amount * axis[1],
+                base[2] + amount * axis[2],
+            ]
+        };
+        let muzzle = step(step(step(eye, forward, 0.3), right, 0.12), up, -0.12);
+        let quad = |axis: [f64; 3], half: f64, color: u32| {
+            mod_api::WorldQuad::new(
+                runtime::beam_quad_corners(muzzle, end, axis, half),
+                color,
+                WorldDepth::ThroughWalls,
+            )
+        };
+        // Crossed ribbons (right-wide and up-wide) in the outer colour
+        // with a half-width white core pair: upstream's additive glow +
+        // main + core quads are three ribbons around the same axis.
+        // ThroughWalls because the endpoint sits exactly on the hit
+        // face; the segment still ends at the nearest-hit face, so
+        // nothing behind a wall can be aimed at or drawn to.
+        let drawn = event.draw.quads(&[
+            quad(right, runtime::BEAM_HALF_WIDTH, runtime::BEAM_COLOR),
+            quad(up, runtime::BEAM_HALF_WIDTH, runtime::BEAM_COLOR),
+            quad(
+                right,
+                runtime::BEAM_HALF_WIDTH / 2.0,
+                runtime::BEAM_CORE_COLOR,
+            ),
+            quad(up, runtime::BEAM_HALF_WIDTH / 2.0, runtime::BEAM_CORE_COLOR),
+        ]);
+        if trace {
+            use std::io::Write as _;
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("/tmp/opencode/mg-beam-trace.log")
+            {
+                let _ = writeln!(file, "[mg-beam] lines result: {drawn:?}");
+            }
+        }
     }
 
     /// `/mininggadgets info|energy|range|upgrade`: the harness controls the in-game
@@ -229,5 +352,23 @@ impl ItemPart for Gadget {
     /// The gadget's tooltip: its charge, its per-block price and its range.
     fn tooltip(&self, host: &dyn ClientHost, event: &mut TooltipEvent<'_>) {
         gadget::tooltip(host, event);
+    }
+
+    /// `Item.getUseDuration`: 72000 like upstream's gadget, so a right
+    /// click becomes a held use whose ticks the continuation counts.
+    fn use_duration(&self, _host: &dyn mod_api::Host, event: &mut mod_api::UseDurationEvent<'_>) {
+        event.duration = 72000;
+    }
+
+    /// `Item.onUseTick`: the held-use continuation (see
+    /// `gadget::on_use_tick`); the press pulse stays in the hooks above.
+    fn on_use_tick(&self, host: HostSide<'_>, event: &mut mod_api::OnUseTickEvent<'_>) {
+        gadget::on_use_tick(host, event);
+    }
+
+    /// The held use ended: clear the pulse guard so the next press is a
+    /// fresh pulse again.
+    fn release_using(&self, host: HostSide<'_>, event: &mut mod_api::ReleaseUsingEvent<'_>) {
+        gadget::release_using(host, event);
     }
 }

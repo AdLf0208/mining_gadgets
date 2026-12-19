@@ -21,7 +21,57 @@
 # teleported first so the chunks the fills touch are loaded.
 #
 # Default run:
-#  N  modification table (command-backed subset, no menu lands yet): the
+#  S  creative battery: the no-battery control reads its 1000000 capacity, a
+#     known 10000 FE charge is set, and installing battery_creative (reply
+#     parsed exact) fills the buffer to Integer.MAX_VALUE/Integer.MAX_VALUE -
+#     upstream's insertButton does updatedMaxEnergy then receiveEnergy(max -
+#     stored) for the creative tier. Clear restores 1000000 and the known
+#     charge reads back 10000/1000000. SELFTEST=1 inverts the filled-buffer
+#     expectation here (first failure of the run) and FAILs naming the buffer.
+#  R  reload: a 3 x 3 plane (centre oak_log[axis=x], eight obsidian) behind a
+#     wool wall stands as ghosts mid-hold; the world is saved (save-all) and
+#     copied while they stand, the copy is scanned to prove the ghost payload
+#     is really in it, and the relaunched copy regrows every cell - the centre
+#     oak_log[axis=x], read by ctl block - with a frame differential against
+#     the mid-hold frame. SELFTEST=1 inverts the centre-state expectation here
+#     (first failure of the run).
+#  P  plane ghost: a 3 x 3 deepslate plane behind a wool wall stands nine
+#     renderblock ghosts mid-countdown (one census call), and the release
+#     restores every cell property-exact (axis x/y/z by row, read per
+#     cell), with the frame differential against the released control.
+#     SELFTEST=1 inverts the nine-cell expectation here (first failure).
+#  Q  ghost: during a 4s hold the aimed cell behind the broken wool reads
+#     mininggadgets:renderblock with the original block in its payload,
+#     the mid-hold frame differs from the same aim after release (pixel
+#     diff), and the release restores the obsidian for no further FE.
+#     SELFTEST=1 inverts the mid-hold cell assertion here (first failure).
+#  X  held use: a 2s hold pulse-breaks the near stone and accumulates
+#     ~40 of the obsidian's 187 countdown ticks; release pays nothing
+#     further (buffer exact, obsidian intact). A full 12s hold completes
+#     the countdown and breaks it (-200 more). SELFTEST=1 inverts the
+#     release buffer here (first failure of the run).
+#  W  laser beam: aiming a held gadget draws the beam (red pixel
+#     readback in the aimed frame, stone-held control reads zero),
+#     then a fresh pulse shot breaks stone at 200 FE.
+#  V  settings controls: shift-click installs size_1, the Size button
+#     cycles range 1->3 (info readback exact, no range command), a 3x3
+#     shot pays 1800 FE, the Size press wraps 3->1, and the fortune_1
+#     toggle square switches it off (info reads (off) at base price).
+#     SELFTEST=1 inverts the 3x3 buffer expectation here (first failure).
+#  U  filter screen: the table menu's ghost slot takes a cobblestone
+#     (parsed slot readback), the Mode button flips to blacklist and the
+#     component reads back exact; with void installed the break voids
+#     (ground 0, inventory 0, 210 FE); the Clear button empties the
+#     component and the same break drops again. SELFTEST=1 inverts the
+#     screen-void ground count here (first failure of the run).
+#  T  modification table menu: placing the table and interacting opens its
+#     container menu (parsed slot count); the gadget goes into slot 0
+#     (click-slot), shift-clicking the magnet card there installs it
+#     (card consumed), a screenshot is taken in the same run when
+#     MG_SCREENSHOT/SHOT_DIR is set, and the screen Extract button returns
+#     the card (count exact, gadget still in slot 0, info empty after
+#     take-out). SELFTEST=1 inverts the button-extract count here.
+#  N  modification table command route: the
 #     placed block reads mininggadgets:modificationtable; table insert
 #     consumes the magnet card from the inventory and installs it (info
 #     readback), extract returns the card, the plain upgrade command writes
@@ -70,14 +120,16 @@
 #     breaks and the buffer is untouched;
 #  F  a flat buffer does nothing at all.
 #
-# SELFTEST=1 flips N's extract-count assertion (M's, L's, K's, J's, I's and
-# A's are unreachable after it): it must FAIL naming the observed count.
+# SELFTEST=1 inverts the first inverted assertion of the run (S's filled
+# buffer, then R's centre-cell state, then P's nine-cell plane count, then Q's
+# ghost cell, X's release buffer, ...): FAIL naming the observed value, with
+# the phases after it unreachable.
 set -Eeuo pipefail
 export LC_ALL=C
 [ -z "${MG_DEBUG:-}" ] || set -x
 
-CLONE=/home/adlf/Desktop/all_the_mods_10_rust_rewrite
-PORT=$CLONE/ports/mininggadgets
+CLONE=${CLONE:-$PWD}
+PORT=${PORT:-$CLONE}
 PIN_BIN=$CLONE/ports/_shared/bin/horizon-7ec3f5b
 CTL=${CTL:-$PIN_BIN/horizon-ctl}
 # A launcher-built game carrying this package (see the header). There is no
@@ -102,12 +154,14 @@ X0=200
 [ -x "$GAME" ] || { echo "missing horizon-client: $GAME" >&2; exit 1; }
 [ -d "$RES/assets" ] || { echo "missing prepared resources: $RES" >&2; exit 1; }
 
+mkdir -p /tmp/opencode
 SCRATCH=$(mktemp -d /tmp/opencode/mininggadgets-home.XXXXXX)
 export HORIZON_HOME=$SCRATCH/game
 export HORIZON_LAUNCHER_HOME=$SCRATCH/launcher
 export XDG_DATA_HOME=$SCRATCH/data
 export XDG_CONFIG_HOME=$SCRATCH/config
 export HORIZON_NO_AUDIO=1
+export MG_BEAM_TRACE=1
 mkdir -p "$(dirname "$SOCK")" "$XDG_CONFIG_HOME"
 rm -f "$SOCK"
 
@@ -173,6 +227,9 @@ reply_of() { # reply_of COMMAND PATTERN
 }
 # The block name at a position.
 block_name() { ctl block "$1" "$2" "$3" | jq -r '.name // .block // empty'; }
+# The canonical block state text at a position (block id plus every property,
+# the same text `Host::block_state_string` writes and `/setblock` reads).
+block_state() { ctl block "$1" "$2" "$3" | jq -r '.state // empty'; }
 # Cobblestone the world holds: on the ground plus in the player's inventory.
 ground_cobble() {
     ctl entities 16 item \
@@ -259,6 +316,52 @@ fire_at_fast() { # fire_at_fast X Y Z
     ctl wait 4 >/dev/null
 }
 
+# Open the modification table's menu: stand near it and look at it, holding
+# the stone - a held gadget claims the click in `right_click_block` (the
+# laser fires and cancels) and the table's own use never runs, so no menu
+# opens (measured hosted run 49532495977: screen stayed `playing`). Stand
+# west of the table, over the arena floor (196..208 x, -4..4 z): the
+# disenchanting_table z+3 spot would be past the floor edge here and the
+# player falls into the void (run 49533191381: screen=`dead`).
+open_table_menu() { # x y z [held-item]
+    local reply
+    ctl tp "$(($1 - 3)).5" "$(($2 + 1))" "$3.5" >/dev/null
+    ctl look-at-block "$1" "$2" "$3" west >/dev/null 2>&1 || true
+    ctl select "${4:-minecraft:stone}" >/dev/null
+    ctl wait 4 >/dev/null
+    echo "  held: $(ctl inventory | jq -c '{selected, hotbar: [.hotbar[] | select(.item != null) | {slot, item}]}')"
+    reply=$(ctl interact "$1" "$2" "$3" west 2>&1 | tr -d '\n' | cut -c1-300)
+    echo "  interact(stone-held): $reply"
+    ctl wait 10 >/dev/null
+    if ctl wait-for screen container --timeout 5 >/dev/null 2>&1; then
+        return 0
+    fi
+    echo "  menu after interact: $(ctl menu 2>&1 | head -c 300)"
+    # Variant 2: crosshair use-item with the stone still held.
+    ctl look-at-block "$1" "$2" "$3" west >/dev/null 2>&1 || true
+    ctl wait 2 >/dev/null
+    reply=$(ctl use-item 2>&1 | tr -d '\n' | cut -c1-300)
+    echo "  use-item(stone-held): $reply"
+    ctl wait 10 >/dev/null
+    if ctl wait-for screen container --timeout 5 >/dev/null 2>&1; then
+        return 0
+    fi
+    echo "  menu after use-item: $(ctl menu 2>&1 | head -c 300)"
+    # Variant 3: empty hand (the selected slot's stone cleared).
+    ctl command "clear @s minecraft:stone" >/dev/null 2>&1 || true
+    ctl wait 4 >/dev/null
+    reply=$(ctl interact "$1" "$2" "$3" west 2>&1 | tr -d '\n' | cut -c1-300)
+    echo "  interact(empty-hand): $reply"
+    ctl wait 10 >/dev/null
+    if ctl wait-for screen container --timeout 5 >/dev/null 2>&1; then
+        return 0
+    fi
+    echo "  block: $(ctl block "$1" "$2" "$3")"
+    echo "  state: $(ctl state | jq -c '{screen, selected, pos: .player.position, target}')"
+    echo "  menu after empty-hand: $(ctl menu 2>&1 | head -c 300)"
+    fail "the table did not open a menu (screen=$(ctl state | jq -r '.screen // ""'))"
+}
+
 echo "== launch (The End arena, content + native bundle) =="
 launch
 arena
@@ -280,6 +383,928 @@ say "mininggadgets energy 10000"
 ctl wait 12 >/dev/null
 expect_energy 10000
 clear_cobble
+
+echo "== S: a creative battery fills the buffer on install =="
+# No-battery control first (base capacity, Config maxPower), with a known
+# charge so the fill is the install's, not a leftover.
+expect_capacity 1000000
+say "mininggadgets energy 10000"
+ctl wait 12 >/dev/null
+expect_energy 10000
+creative_reply=$(reply_of "mininggadgets upgrade battery_creative" 'Mining Gadget upgrades:')
+echo "  upgrade reply: $creative_reply"
+[ "$creative_reply" = "Mining Gadget upgrades: battery_creative, per block 0, range 1 of 1." ] \
+    || fail "the battery_creative reply is '$creative_reply'"
+if [ "$SELFTEST" = 1 ]; then
+    echo "(selftest, must fail) asserting the buffer was NOT filled"
+    expect_energy 10000
+else
+    expect_energy 2147483647
+fi
+expect_capacity 2147483647
+# Extract restores the base capacity and clamps the full buffer to it
+# (upstream's updatedMaxEnergy min-clamp); the phase then re-sets the known
+# charge for the later phases.
+say "mininggadgets upgrade clear"
+ctl wait 12 >/dev/null
+expect_capacity 1000000
+expect_energy 1000000
+say "mininggadgets energy 10000"
+ctl wait 12 >/dev/null
+expect_energy 10000
+
+echo "== R: ghost orphan regrow across a save/reload =="
+# The 0.2.16 payload carries the original's canonical state text; this proves
+# it across a real save and reload. A wool wall in front takes the press pulse;
+# the plane behind it is eight obsidian around one oak_log[axis=x], so the
+# countdown (the plane average, ~500 ticks with Mining Fatigue) far outlives the
+# save. The world is saved and copied while the ghosts stand, the copy is
+# scanned for the ghost payload (so the reload assertion cannot pass
+# vacuously), and the relaunched copy's orphan tick regrows every cell - the
+# centre back to oak_log[axis=x], read by ctl block. SELFTEST=1 inverts that
+# centre-state expectation here.
+ctl command "effect give @s minecraft:mining_fatigue 30 0" >/dev/null
+for r_y in 101 102 103; do
+    for r_z in -1 0 1; do
+        ctl command "execute in minecraft:the_end run setblock $((X0 + 2)) $r_y $r_z minecraft:white_wool" >/dev/null
+        if [ "$r_y" = 102 ] && [ "$r_z" = 0 ]; then
+            ctl command "execute in minecraft:the_end run setblock $((X0 + 3)) $r_y $r_z minecraft:oak_log[axis=x]" >/dev/null
+        else
+            ctl command "execute in minecraft:the_end run setblock $((X0 + 3)) $r_y $r_z minecraft:obsidian" >/dev/null
+        fi
+    done
+done
+ctl wait 4 >/dev/null
+say "mininggadgets upgrade size_1"
+ctl wait 12 >/dev/null
+say "mininggadgets range 3"
+ctl wait 12 >/dev/null
+say "mininggadgets energy 10000"
+ctl wait 12 >/dev/null
+ctl select mininggadgets:mininggadget >/dev/null
+ctl wait 4 >/dev/null
+ctl look-at-block $((X0 + 2)) 102 0 west >/dev/null 2>&1 || true
+ctl wait 4 >/dev/null
+r_ghost=""
+r_after=""
+if [ -n "${MG_SCREENSHOT:-}" ]; then
+    r_ghost="$(dirname "$MG_SCREENSHOT")/ghostorphan.png"
+    r_after="$(dirname "$MG_SCREENSHOT")/ghostorphanrestored.png"
+elif [ -n "${SHOT_DIR:-}" ]; then
+    r_ghost="$SHOT_DIR/ghostorphan.png"
+    r_after="$SHOT_DIR/ghostorphanrestored.png"
+fi
+ctl use-item --hold 30 >/dev/null 2>&1 &
+r_bg=$!
+sleep 5
+r_mid=$(ctl blocks $((X0 + 3)) 101 -1 $((X0 + 3)) 103 1)
+r_cells=$(jq -r '.counts["mininggadgets:renderblock"] // 0' <<<"$r_mid")
+echo "  mid-hold plane census: $(jq -c '.counts' <<<"$r_mid")"
+[ "$r_cells" = 9 ] \
+    || fail "R: only $r_cells of 9 plane cells stood as ghosts mid-hold (census $(jq -c '.counts' <<<"$r_mid"))"
+if [ -n "$r_ghost" ]; then
+    rm -f "$r_ghost"
+    ctl screenshot "$r_ghost" >/dev/null 2>&1 || fail "the orphan ghost screenshot failed"
+    [ -s "$r_ghost" ] || fail "no orphan ghost screenshot was written"
+fi
+# Save the standing plane and keep that exact world as the reload target: the
+# quit path may take the ghosts back, the copy cannot. The game folder is the
+# launch's working directory (launch_api: saves/ under the game dir, default the
+# working directory), so the world is found under $SCRATCH, not HORIZON_HOME.
+ctl save-all >/dev/null
+r_world=$(find "$SCRATCH" -maxdepth 6 -type d -name "$WORLD" -path "*/saves/*" 2>/dev/null | head -1)
+[ -n "$r_world" ] || fail "cannot find the saved world $WORLD under $SCRATCH"
+r_saves=${r_world%/*}
+r_orphan="$r_saves/${WORLD}Orphan"
+rm -rf "$r_orphan"
+cp -a "$r_world" "$r_orphan" \
+    || fail "cannot copy the saved world to $r_orphan"
+r_saved=$(python3 "$PORT/tools/ghost-saved.py" "$r_orphan" 2>&1) \
+    || fail "the saved copy carries no standing ghost payload: $r_saved"
+echo "  saved copy scan: $r_saved"
+r_oak=$(sed -n 's/.*oak_log_axis_x=\([0-9][0-9]*\).*/\1/p' <<<"$r_saved")
+[ "${r_oak:-0}" -ge 1 ] || fail "the saved copy carries no oak_log[axis=x] payload: $r_saved"
+# Quit the original and open the copy; the orphan tick regrows from the saved
+# payload alone (the in-memory ghost map is empty in the new session).
+ctl quit >/dev/null 2>&1 || true
+r_gone=0
+for _ in $(seq 1 180); do
+    if r_state=$(ctl state 2>&1); then
+        sleep 1
+        continue
+    fi
+    case "$r_state" in
+        *"save is in progress"*) sleep 1 ;;
+        *) r_gone=1; break ;;
+    esac
+done
+kill $r_bg 2>/dev/null || true
+wait $r_bg 2>/dev/null || true
+[ "$r_gone" = 1 ] || fail "the game did not quit for the reload"
+launch "${WORLD}Orphan"
+ctl wait 40 >/dev/null
+r_center=$(block_state $((X0 + 3)) 102 0)
+echo "  centre cell after reload: $r_center"
+if [ "$SELFTEST" = 1 ]; then
+    echo "(selftest, must fail) asserting the orphan did NOT regrow the oak log"
+    [ "$r_center" != "minecraft:oak_log[axis=x]" ] \
+        || fail "orphan regrow: the centre cell reads '$r_center', expected a not-regrown state (selftest inversion; the orphan really regrew)"
+else
+    [ "$r_center" = "minecraft:oak_log[axis=x]" ] \
+        || fail "orphan regrow: the centre cell reads '$r_center', expected minecraft:oak_log[axis=x]"
+fi
+r_plane=$(ctl blocks $((X0 + 3)) 101 -1 $((X0 + 3)) 103 1)
+echo "  plane census after reload: $(jq -c '.counts' <<<"$r_plane")"
+[ "$(jq -r '.counts["mininggadgets:renderblock"] // 0' <<<"$r_plane")" = 0 ] \
+    || fail "R: a renderblock orphan still stands after the reload"
+[ "$(jq -r '.counts["minecraft:oak_log"] // 0' <<<"$r_plane")" = 1 ] \
+    || fail "R: the regrown plane has no single oak_log"
+[ "$(jq -r '.counts["minecraft:obsidian"] // 0' <<<"$r_plane")" = 8 ] \
+    || fail "R: the regrown plane is not the eight obsidian neighbours"
+if [ -n "$r_after" ]; then
+    ctl screenshot "$r_after" >/dev/null 2>&1 || fail "the restored plane screenshot failed"
+    [ -s "$r_after" ] || fail "no restored plane screenshot was written"
+fi
+if [ -n "$r_ghost" ] && [ -n "$r_after" ]; then
+    r_diff=$(python3 "$PORT/tools/read-ghost.py" "$r_ghost" "$r_after" 2>/dev/null || true)
+    echo "  orphan frame diff: $r_diff"
+    r_pixels=$(sed -n 's/^ghost_diff_pixels=\([0-9][0-9]*\).*/\1/p' <<<"$r_diff")
+    [ -n "$r_pixels" ] || fail "the orphan frame diff did not parse: $r_diff"
+    [ "$r_pixels" -ge 40 ] || fail "orphan frame: $r_pixels differing pixels, expected at least 40"
+fi
+# Restore the entry state the next phases expect.
+ctl command "execute in minecraft:the_end run fill $((X0 + 2)) 101 -1 $((X0 + 3)) 103 1 minecraft:air" >/dev/null
+ctl command "execute in minecraft:the_end run kill @e[type=minecraft:item]" >/dev/null
+ctl command "effect clear @s minecraft:mining_fatigue" >/dev/null
+say "mininggadgets upgrade clear"
+ctl wait 12 >/dev/null
+say "mininggadgets range 1"
+ctl wait 12 >/dev/null
+say "mininggadgets energy 10000"
+ctl wait 12 >/dev/null
+expect_energy 10000
+clear_cobble
+
+echo "== P: whole-plane ghost (nine cells, exact state properties) =="
+# The plane is ghosted cell by cell: the wool wall in front breaks on the
+# press pulse, then the held countdown covers the whole 3 x 3 deepslate
+# plane behind it. Mining Fatigue triples the countdown (the plane average,
+# 33 ticks, becomes 101) so it outlives the 1.5 s hold AND the few ticks the
+# manually started use keeps accumulating after release; without it a
+# 30-tick hold could complete a 33-tick countdown and break the plane. One
+# ghost block entity stands per plane cell (one census call), and the
+# release restores every cell with its own properties (an axis per row),
+# read back per cell from the same census.
+ctl command "effect give @s minecraft:mining_fatigue 30 0" >/dev/null
+for p_y in 101 102 103; do
+    case $((p_y % 3)) in
+        2) p_axis=x ;;
+        0) p_axis=y ;;
+        *) p_axis=z ;;
+    esac
+    for p_z in -1 0 1; do
+        ctl command "execute in minecraft:the_end run setblock $((X0 + 2)) $p_y $p_z minecraft:white_wool" >/dev/null
+        ctl command "execute in minecraft:the_end run setblock $((X0 + 3)) $p_y $p_z minecraft:deepslate[axis=$p_axis]" >/dev/null
+    done
+done
+ctl wait 4 >/dev/null
+say "mininggadgets upgrade size_1"
+ctl wait 12 >/dev/null
+say "mininggadgets range 3"
+ctl wait 12 >/dev/null
+say "mininggadgets energy 10000"
+ctl wait 12 >/dev/null
+ctl select mininggadgets:mininggadget >/dev/null
+ctl wait 4 >/dev/null
+ctl look-at-block $((X0 + 2)) 102 0 west >/dev/null 2>&1 || true
+ctl wait 4 >/dev/null
+p_ghost=""
+p_ctrl=""
+if [ -n "${MG_SCREENSHOT:-}" ]; then
+    p_ghost="$(dirname "$MG_SCREENSHOT")/ghostplane.png"
+    p_ctrl="$(dirname "$MG_SCREENSHOT")/ghostplanecontrol.png"
+elif [ -n "${SHOT_DIR:-}" ]; then
+    p_ghost="$SHOT_DIR/ghostplane.png"
+    p_ctrl="$SHOT_DIR/ghostplanecontrol.png"
+fi
+ctl use-item --hold 1.5 >/dev/null 2>&1 &
+p_bg=$!
+sleep 0.6
+p_mid=$(ctl blocks $((X0 + 3)) 101 -1 $((X0 + 3)) 103 1)
+p_cells=$(jq -r '.counts["mininggadgets:renderblock"] // 0' <<<"$p_mid")
+p_left=$(jq -r '.counts["minecraft:deepslate"] // 0' <<<"$p_mid")
+echo "  mid-hold plane census: $(jq -c '.counts' <<<"$p_mid")"
+if [ -n "$p_ghost" ]; then
+    rm -f "$p_ghost"
+    ctl screenshot "$p_ghost" >/dev/null 2>&1 || fail "the plane ghost screenshot failed"
+    [ -s "$p_ghost" ] || fail "no plane ghost screenshot was written"
+fi
+wait $p_bg 2>/dev/null || true
+# The manually started use keeps ticking a few ticks after release; the lost-use
+# path restores the player's ghosts once its freshness window lapses. Wait it out
+# before reading the released plane.
+ctl wait 20 >/dev/null
+if [ "$SELFTEST" = 1 ]; then
+    echo "(selftest, must fail) asserting the plane was not ghosted whole"
+    [ "$p_cells" -lt 9 ] || fail "plane ghost: $p_cells of 9 cells stood mid-hold, expected fewer (selftest inversion; the whole plane really ghosted)"
+else
+    [ "$p_cells" = 9 ] || fail "plane ghost: only $p_cells of 9 cells stood mid-hold (census $(jq -c '.counts' <<<"$p_mid"))"
+    [ "$p_left" = 0 ] || fail "plane ghost: $p_left deepslate cells were not replaced by a ghost"
+fi
+# Property-exact release: each row comes back with its own axis.
+p_after=$(ctl blocks $((X0 + 3)) 101 -1 $((X0 + 3)) 103 1)
+echo "  released plane census: $(jq -c '.counts' <<<"$p_after")"
+for p_axis in x y z; do
+    p_got=$(jq --arg state "minecraft:deepslate[axis=$p_axis]" '[.blocks[] | select(.[3] == $state)] | length' <<<"$p_after")
+    [ "$p_got" = 3 ] \
+        || fail "plane release: $p_got cells came back axis=$p_axis, expected 3 (states $(jq -c '[.blocks[][3]]' <<<"$p_after"))"
+done
+echo "  released plane: 9 of 9 cells property-exact (3 per axis)"
+# The countdown has halted and every ghost is back: drop the slow-down so the
+# control frame and the later phases run at the ordinary dig speed.
+ctl command "effect clear @s minecraft:mining_fatigue" >/dev/null
+# The brief's per-cell readback: one restored cell through `ctl block`, its
+# canonical text carrying the property the ghost payload carried.
+p_one=$(block_state $((X0 + 3)) 102 0)
+echo "  ctl block at the middle restored cell: $p_one"
+[ "$p_one" = "minecraft:deepslate[axis=y]" ] \
+    || fail "the middle cell reads '$p_one', expected minecraft:deepslate[axis=y] (property-exact restore)"
+if [ -n "$p_ctrl" ]; then
+    ctl screenshot "$p_ctrl" >/dev/null 2>&1 || fail "the plane ghost control screenshot failed"
+fi
+if [ -n "$p_ghost" ] && [ -n "$p_ctrl" ]; then
+    p_diff=$(python3 "$PORT/tools/read-ghost.py" "$p_ghost" "$p_ctrl" 2>/dev/null || true)
+    echo "  plane ghost frame diff: $p_diff"
+    p_pixels=$(sed -n 's/^ghost_diff_pixels=\([0-9][0-9]*\).*/\1/p' <<<"$p_diff")
+    [ -n "$p_pixels" ] || fail "the plane ghost frame diff did not parse: $p_diff"
+    [ "$p_pixels" -ge 40 ] || fail "plane ghost frame: $p_pixels differing pixels, expected at least 40"
+fi
+# The draw parsed the payload's canonical text back into the exact
+# properties: the trace names what each ghost drew.
+p_props=$(grep mg-ghost /tmp/opencode/mg-beam-trace.log 2>/dev/null | grep -o 'props=\[[^]]*\]' | sort -u | tr '\n' ' ' || true)
+echo "  ghost draw props seen: $p_props"
+for p_axis in x y z; do
+    case "$p_props" in
+        *"axis\", \"$p_axis"*) ;;
+        *) fail "the ghost draw never saw axis=$p_axis: $p_props" ;;
+    esac
+done
+# Clear the walls and the entry state the later phases expect.
+ctl command "execute in minecraft:the_end run fill $((X0 + 2)) 101 -1 $((X0 + 3)) 103 1 minecraft:air" >/dev/null
+ctl command "execute in minecraft:the_end run kill @e[type=minecraft:item]" >/dev/null
+say "mininggadgets upgrade clear"
+ctl wait 12 >/dev/null
+say "mininggadgets range 1"
+ctl wait 12 >/dev/null
+say "mininggadgets energy 10000"
+ctl wait 12 >/dev/null
+expect_energy 10000
+clear_cobble
+
+echo "== Q: renderblock ghost over the held countdown =="
+# While a countdown runs on the aimed cell it is a mininggadgets:renderblock
+# ghost carrying the original block, and the release puts the original back
+# without paying anything further. A wool block in front is the press
+# pulse's; the obsidian behind is the countdown (187 ticks, longer than the
+# 6 s hold), so the ghost is read and framed mid-hold.
+ctl command "execute in minecraft:the_end run setblock $((X0 + 2)) 101 0 minecraft:white_wool" >/dev/null
+ctl command "execute in minecraft:the_end run setblock $((X0 + 3)) 101 0 minecraft:obsidian" >/dev/null
+# Bedrock under the ray: after the wool breaks the downward pick would
+# otherwise walk the arena floor during the hold (the X phase's lesson).
+ctl command "execute in minecraft:the_end run setblock $((X0 + 2)) 100 0 minecraft:bedrock" >/dev/null
+ctl command "execute in minecraft:the_end run setblock $((X0 + 3)) 100 0 minecraft:bedrock" >/dev/null
+ctl wait 4 >/dev/null
+ctl select mininggadgets:mininggadget >/dev/null
+ctl wait 4 >/dev/null
+ctl look-at $((X0 + 2)) 101.9 0.5 >/dev/null 2>&1 || true
+ctl wait 4 >/dev/null
+q_ghost=""
+q_ctrl=""
+if [ -n "${MG_SCREENSHOT:-}" ]; then
+    q_ghost="$(dirname "$MG_SCREENSHOT")/ghost.png"
+    q_ctrl="$(dirname "$MG_SCREENSHOT")/ghostcontrol.png"
+elif [ -n "${SHOT_DIR:-}" ]; then
+    q_ghost="$SHOT_DIR/ghost.png"
+    q_ctrl="$SHOT_DIR/ghostcontrol.png"
+fi
+ctl use-item --hold 6 >/dev/null 2>&1 &
+q_bg=$!
+sleep 4
+q_cell=$(block_name $((X0 + 3)) 101 0)
+# `/data get block` refuses a mod block entity at this pin ("The target block
+# is not a block entity", run 50156940226), so the ghost's payload is proven
+# by what it draws (the read-open frame) and by its own trace line.
+echo "  mid-hold cell: $q_cell"
+if [ -n "$q_ghost" ]; then
+    rm -f "$q_ghost"
+    ctl screenshot "$q_ghost" >/dev/null 2>&1 || fail "the ghost screenshot failed"
+    [ -s "$q_ghost" ] || fail "no ghost screenshot was written"
+fi
+echo "  ghost trace: $(grep mg-ghost /tmp/opencode/mg-beam-trace.log 2>/dev/null | tail -4 | tr '\n' '|' || true)"
+wait $q_bg 2>/dev/null || true
+ctl wait 10 >/dev/null
+q_after=$(block_name $((X0 + 3)) 101 0)
+echo "  after release: $q_after"
+if [ -n "$q_ctrl" ]; then
+    ctl screenshot "$q_ctrl" >/dev/null 2>&1 || fail "the ghost control screenshot failed"
+fi
+if [ "$SELFTEST" = 1 ]; then
+    echo "(selftest, must fail) asserting the mid-hold cell is NOT the ghost"
+    [ "$q_cell" != "mininggadgets:renderblock" ] \
+        || fail "mid-hold cell reads $q_cell, expected a not-ghost (selftest inversion; the ghost really stood)"
+else
+    [ "$q_cell" = "mininggadgets:renderblock" ] \
+        || fail "mid-hold cell is '$q_cell', expected mininggadgets:renderblock (the ghost)"
+fi
+[ "$q_after" = "minecraft:obsidian" ] \
+    || fail "release left '$q_after' at the ghost cell, expected minecraft:obsidian"
+if [ -n "$q_ghost" ] && [ -n "$q_ctrl" ]; then
+    q_diff=$(python3 "$PORT/tools/read-ghost.py" "$q_ghost" "$q_ctrl" 2>/dev/null || true)
+    echo "  ghost frame diff: $q_diff"
+    q_pixels=$(sed -n 's/^ghost_diff_pixels=\([0-9][0-9]*\).*/\1/p' <<<"$q_diff")
+    [ -n "$q_pixels" ] || fail "the ghost frame diff did not parse: $q_diff"
+    if [ "$SELFTEST" = 1 ]; then
+        q_min=0
+    else
+        q_min=40
+    fi
+    [ "$q_pixels" -ge "$q_min" ] \
+        || fail "ghost frame: $q_pixels differing pixels, expected at least $q_min"
+fi
+expect_energy 9800
+say "mininggadgets energy 10000"
+ctl wait 12 >/dev/null
+clear_cobble
+
+echo "== X: held use (pulse break, countdown continuation, release pays nothing) =="
+ctl command "execute in minecraft:the_end run setblock $((X0 + 2)) 101 0 minecraft:stone" >/dev/null
+ctl command "execute in minecraft:the_end run setblock $((X0 + 3)) 101 0 minecraft:obsidian" >/dev/null
+# Bedrock seals under the ray: after the near stone breaks, the downward
+# pick would otherwise walk the floor row stone by stone during a hold
+# (measured -800 FE in a 2s hold, run 49609542926).
+for x in 202 203 204; do
+    ctl command "execute in minecraft:the_end run setblock $x 100 0 minecraft:bedrock" >/dev/null
+done
+ctl wait 4 >/dev/null
+ctl select mininggadgets:mininggadget >/dev/null
+ctl wait 4 >/dev/null
+ctl look-at 202 101.9 0.5 >/dev/null 2>&1 || true
+ctl wait 4 >/dev/null
+# Hold 2s: the press pulse breaks the near stone (-200); the obsidian
+# behind it accumulates ~40 of its 187 countdown ticks, then release.
+ctl use-item --hold 2 >/dev/null 2>&1 &
+x_bg=$!
+wait $x_bg 2>/dev/null || true
+ctl wait 10 >/dev/null
+echo "  dig trace (release leg): $(grep mg-dig /tmp/opencode/mg-beam-trace.log 2>/dev/null | head -50 | tr '\n' '|' || true)"
+[ "$(block_name $((X0 + 2)) 101 0)" = "minecraft:air" ] \
+    || fail "held-use press broke nothing (near cell is '$(block_name $((X0 + 2)) 101 0)')"
+[ "$(block_name $((X0 + 3)) 101 0)" = "minecraft:obsidian" ] \
+    || fail "release mid-countdown: obsidian cell is '$(block_name $((X0 + 3)) 101 0)', expected minecraft:obsidian"
+if [ "$SELFTEST" = 1 ]; then
+    echo "(selftest: asserting the release buffer at the inverted value)"
+    x_expect_buffer=9700
+else
+    x_expect_buffer=9800
+fi
+expect_energy $x_expect_buffer
+echo "  release mid-countdown: obsidian intact, buffer asserted $x_expect_buffer (only the pulse paid)"
+clear_cobble
+# Continuation: far stone behind a fresh near OBSIDIAN. The press
+# pulse breaks the obsidian (-200, 187-tick cooldown); the far stone's
+# 5-tick countdown completes long before, its dig fires are refused
+# by that cooldown until it expires (~tick 187), and the next dig
+# fire breaks it (-200 more). A 12s hold covers the whole sequence;
+# without the continuation the far stone would still stand. (Stone
+# behind stone was tried first: pulse/dig ordering there produced
+# ambiguous single-charge outcomes across runs 49609542926-49636329507.)
+ctl command "execute in minecraft:the_end run setblock $((X0 + 2)) 101 0 minecraft:obsidian" >/dev/null
+ctl command "execute in minecraft:the_end run setblock $((X0 + 3)) 101 0 minecraft:stone" >/dev/null
+ctl wait 4 >/dev/null
+say "mininggadgets energy 10000"
+ctl wait 12 >/dev/null
+ctl look-at 202 101.9 0.5 >/dev/null 2>&1 || true
+ctl wait 4 >/dev/null
+ctl use-item --hold 12 >/dev/null 2>&1 &
+x_bg=$!
+wait $x_bg 2>/dev/null || true
+ctl wait 10 >/dev/null
+echo "  dig fires (all legs): $(grep 'fire=true' /tmp/opencode/mg-beam-trace.log 2>/dev/null | tr '\n' '|' || true)"
+echo "  near cell after continuation hold: $(block_name $((X0 + 2)) 101 0)"
+[ "$(block_name $((X0 + 2)) 101 0)" = "minecraft:air" ] \
+    || fail "continuation hold: near obsidian cell is '$(block_name $((X0 + 2)) 101 0)', expected minecraft:air"
+[ "$(block_name $((X0 + 3)) 101 0)" = "minecraft:air" ] \
+    || fail "continuation hold: far stone cell is '$(block_name $((X0 + 3)) 101 0)', expected minecraft:air"
+expect_energy 9600
+echo "  continuation hold: far stone broken after cooldown+countdown, buffer 9600"
+clear_cobble
+say "mininggadgets energy 10000"
+ctl wait 12 >/dev/null
+expect_energy 10000
+
+echo "== W: laser beam (hold-to-draw render, then the 200 FE break) =="
+ctl command "execute in minecraft:the_end run setblock $((X0 + 2)) 101 0 minecraft:stone" >/dev/null
+ctl give minecraft:stone 1 >/dev/null
+ctl wait 6 >/dev/null
+ctl select mininggadgets:mininggadget >/dev/null
+ctl wait 4 >/dev/null
+ctl look-at-block $((X0 + 2)) 101 0 west >/dev/null 2>&1 || true
+w_shot=""
+if [ -n "${MG_SCREENSHOT:-}" ]; then
+    w_shot="$(dirname "$MG_SCREENSHOT")/beam.png"
+elif [ -n "${SHOT_DIR:-}" ]; then
+    w_shot="$SHOT_DIR/beam.png"
+fi
+w_count=0
+if [ -n "$w_shot" ]; then
+    # Aim-only capture (the 0.2.13 proven loop): the beam gates on
+    # held+aimed; gating on the client in-use state was measured dead
+    # under the harness's serialized hold (run 49637684562 trace:
+    # held=false in every sample during a background hold).
+    w_try=0
+    while [ "$w_try" -lt 6 ]; do
+        w_try=$((w_try + 1))
+        ctl wait 10 >/dev/null
+        ctl mouse-move 12 4 >/dev/null 2>&1 || true
+        ctl wait 4 >/dev/null
+        ctl mouse-move -12 -4 >/dev/null 2>&1 || true
+        ctl wait 4 >/dev/null
+        rm -f "$w_shot"
+        ctl screenshot "$w_shot" >/dev/null 2>&1 || fail "beam screenshot failed (attempt $w_try)"
+        [ -s "$w_shot" ] || fail "no beam screenshot was written (attempt $w_try)"
+        w_line=$(python3 "$PORT/tools/read-beam.py" "$w_shot" 2>/dev/null || true)
+        w_count=$(sed -nE 's/.*beam_pixels=([0-9]+).*/\1/p' <<<"$w_line")
+        [ -n "$w_count" ] || w_count=0
+        echo "  beam frame $w_try: $w_line"
+        if [ "$w_count" -gt 0 ]; then
+            break
+        fi
+    done
+    echo "  beam pixels in aimed frame: $w_count (attempts $w_try/6)"
+    echo "  beam trace (tail): $(tail -5 /tmp/opencode/mg-beam-trace.log 2>/dev/null | tr '\n' '|')"
+fi
+if [ "$SELFTEST" = 1 ]; then
+    [ "$w_count" = 0 ] || fail "beam pixels: $w_count red pixels in the aimed frame, expected 0 (selftest inversion; the beam really drew)"
+    fail "beam pixels: 0, expected at least 20 (selftest inversion passed vacuously - no beam drew)"
+fi
+[ -n "$w_shot" ] || fail "no screenshot path for the beam leg (SHOT_DIR/MG_SCREENSHOT unset)"
+[ "$w_count" -ge 20 ] || fail "beam pixels: $w_count, expected at least 20 red beam pixels in the aimed frame"
+# Control: same aim with stone in hand (no use) draws no beam.
+ctl select minecraft:stone >/dev/null
+ctl wait 4 >/dev/null
+ctl command "execute in minecraft:the_end run setblock $((X0 + 2)) 101 0 minecraft:stone" >/dev/null
+ctl wait 4 >/dev/null
+ctl look-at-block $((X0 + 2)) 101 0 west >/dev/null 2>&1 || true
+ctl wait 10 >/dev/null
+w_ctrl=""
+if [ -n "${MG_SCREENSHOT:-}" ]; then
+    w_ctrl="$(dirname "$MG_SCREENSHOT")/beamcontrol.png"
+elif [ -n "${SHOT_DIR:-}" ]; then
+    w_ctrl="$SHOT_DIR/beamcontrol.png"
+fi
+ctl screenshot "$w_ctrl" >/dev/null 2>&1 || fail "beam control screenshot failed"
+w_line=$(python3 "$PORT/tools/read-beam.py" "$w_ctrl" 2>/dev/null || true)
+w_ctrl_count=$(sed -nE 's/.*beam_pixels=([0-9]+).*/\1/p' <<<"$w_line")
+echo "  beam control (stone held, no use): $w_line"
+[ "$w_ctrl_count" = 0 ] || fail "beam control: $w_ctrl_count red pixels with stone held, expected 0"
+# The break itself: fresh stone, gadget selected, pulse fire, 200 FE.
+say "mininggadgets energy 10000"
+ctl wait 12 >/dev/null
+ctl select mininggadgets:mininggadget >/dev/null
+ctl wait 4 >/dev/null
+fire_at $((X0 + 2)) 101 0
+[ "$(block_name $((X0 + 2)) 101 0)" = "minecraft:air" ] \
+    || fail "the beam-leg shot broke nothing (cell is '$(block_name $((X0 + 2)) 101 0)')"
+expect_energy 9800
+echo "  beam-leg break: cell air at 200 FE (buffer 9800)"
+clear_cobble
+say "mininggadgets energy 10000"
+ctl wait 12 >/dev/null
+expect_energy 10000
+
+echo "== V: settings controls (Size cycle + upgrade toggle squares) =="
+ctl command "execute in minecraft:the_end run setblock $((X0 + 2)) 101 3 mininggadgets:modificationtable" >/dev/null
+ctl give mininggadgets:upgrade_size_1 1 >/dev/null
+ctl give mininggadgets:upgrade_fortune_1 1 >/dev/null
+ctl give minecraft:stone 1 >/dev/null
+ctl wait 6 >/dev/null
+open_table_menu $((X0 + 2)) 101 3
+v_slots=$(ctl screen | jq '[.slots[] | select(.slot >= 300)] | length' 2>/dev/null || echo 0)
+[ "$v_slots" = 31 ] || fail "the table menu shows $v_slots container slots, expected 31"
+echo "  menu open: $v_slots container slots"
+v_src=$(ctl screen | jq -r '[.slots[] | select(.slot < 36 and .item == "mininggadgets:mininggadget") | .slot] | .[0] // ""')
+[ -n "$v_src" ] || fail "the gadget is not in the inventory slots"
+ctl click-slot "$v_src" >/dev/null || fail "cannot pick up the gadget from slot $v_src"
+ctl wait 2 >/dev/null
+ctl click-slot 300 >/dev/null || fail "cannot place the gadget into table slot 300"
+ctl wait 10 >/dev/null
+v_card=$(ctl screen | jq -r '[.slots[] | select(.slot < 36 and .item == "mininggadgets:upgrade_size_1") | .slot] | .[0] // ""')
+[ -n "$v_card" ] || fail "the size_1 card is not in the inventory slots"
+v_click=$(ctl click-slot "$v_card" shift 2>&1 | tr -d '\n' | cut -c1-200)
+echo "  shift-click size_1 slot $v_card: $v_click"
+ctl wait 8 >/dev/null
+[ "$(card_count mininggadgets:upgrade_size_1)" = 0 ] \
+    || fail "shift-click insert left $(card_count mininggadgets:upgrade_size_1) size_1 cards, expected 0 (consumed)"
+v_ui=$(ctl ui)
+v_w=$(jq -r '.gui_size[0] | floor' <<<"$v_ui")
+v_h=$(jq -r '.gui_size[1] | floor' <<<"$v_ui")
+case "$v_w$v_h" in ''|*[!0-9]*) fail "no GUI size to place the settings presses: $v_ui" ;; esac
+v_gox=$(( (v_w - 176) / 2 ))
+v_goy=$(( (v_h - 278) / 2 ))
+# Size button (panel point 88,172): range 1 -> 3, no range command sent.
+v_press=$(ctl click-at $((v_gox + 88)) $((v_goy + 172)) 2>&1 | tr -d '\n' | cut -c1-200)
+echo "  size button click-at $((v_gox + 88)),$((v_goy + 172)): $v_press"
+ctl wait 10 >/dev/null
+v_shot=""
+if [ -n "${MG_SCREENSHOT:-}" ]; then
+    v_shot="$(dirname "$MG_SCREENSHOT")/settings.png"
+elif [ -n "${SHOT_DIR:-}" ]; then
+    v_shot="$SHOT_DIR/settings.png"
+fi
+if [ -n "$v_shot" ]; then
+    ctl screenshot "$v_shot" >/dev/null 2>&1 || fail "the settings screenshot failed"
+    echo "  screenshot saved (read-opened by the agent after this run)"
+fi
+ctl close >/dev/null 2>&1 || true
+ctl wait 4 >/dev/null
+# Take the gadget out and read the screen-set range back (info only).
+open_table_menu $((X0 + 2)) 101 3
+ctl click-slot 300 >/dev/null || fail "cannot pick the gadget up from table slot 300"
+ctl wait 2 >/dev/null
+v_empty=$(ctl screen | jq -r '[.slots[] | select(.slot < 36 and (.item == null)) | .slot] | .[0] // ""')
+[ -n "$v_empty" ] || fail "no empty inventory slot to deposit the gadget into"
+ctl click-slot "$v_empty" >/dev/null || fail "cannot deposit the gadget into slot $v_empty"
+ctl wait 4 >/dev/null
+ctl close >/dev/null 2>&1 || true
+ctl wait 4 >/dev/null
+ctl select mininggadgets:mininggadget >/dev/null
+ctl wait 4 >/dev/null
+ctl tp $X0.5 101 0.5 >/dev/null
+ctl wait 4 >/dev/null
+v_info=$(info)
+echo "  info after settings Size press: $v_info"
+case "$v_info" in
+    *"range 3 of 3, upgrades size_1,"*) ;;
+    *) fail "the info line after the Size press is '$v_info'" ;;
+esac
+# 3x3 shot at range 3 (phase D's wall): 9 blocks at 200 FE = 1800.
+ctl command "execute in minecraft:the_end run fill $((X0 + 2)) 100 -1 $((X0 + 2)) 102 1 minecraft:stone" >/dev/null
+ctl wait 4 >/dev/null
+clear_cobble
+fire_at $((X0 + 2)) 101 0
+v_air=0
+for v_y in 100 101 102; do
+    for v_z in -1 0 1; do
+        [ "$(block_name $((X0 + 2)) "$v_y" "$v_z")" = "minecraft:air" ] && v_air=$((v_air + 1))
+    done
+done
+[ "$v_air" = 9 ] || fail "settings shot: only $v_air of the 3 x 3 face became air"
+[ "$(cobble)" = 9 ] || fail "settings shot: $(cobble) cobblestone, expected 9"
+if [ "$SELFTEST" = 1 ]; then
+    echo "(selftest: asserting the settings-shot buffer at the inverted value)"
+    v_expect_buffer=8100
+else
+    v_expect_buffer=8200
+fi
+expect_energy $v_expect_buffer
+echo "  settings 3x3 shot: 9 air, 9 cobblestone, buffer asserted $v_expect_buffer"
+clear_cobble
+say "mininggadgets energy 10000"
+ctl wait 12 >/dev/null
+# Wrap differential: Size press at max wraps range back to 1.
+open_table_menu $((X0 + 2)) 101 3
+v_src=$(ctl screen | jq -r '[.slots[] | select(.slot < 36 and .item == "mininggadgets:mininggadget") | .slot] | .[0] // ""')
+[ -n "$v_src" ] || fail "the gadget is not in the inventory slots for the wrap leg"
+ctl click-slot "$v_src" >/dev/null || fail "cannot pick up the gadget from slot $v_src"
+ctl wait 2 >/dev/null
+ctl click-slot 300 >/dev/null || fail "cannot place the gadget into table slot 300 for the wrap leg"
+ctl wait 10 >/dev/null
+v_press=$(ctl click-at $((v_gox + 88)) $((v_goy + 172)) 2>&1 | tr -d '\n' | cut -c1-200)
+echo "  size wrap press click-at $((v_gox + 88)),$((v_goy + 172)): $v_press"
+ctl wait 10 >/dev/null
+ctl click-slot 300 >/dev/null || fail "cannot pick the gadget up from table slot 300 after wrap"
+ctl wait 2 >/dev/null
+v_empty=$(ctl screen | jq -r '[.slots[] | select(.slot < 36 and (.item == null)) | .slot] | .[0] // ""')
+[ -n "$v_empty" ] || fail "no empty inventory slot to deposit the gadget into after wrap"
+ctl click-slot "$v_empty" >/dev/null || fail "cannot deposit the gadget into slot $v_empty after wrap"
+ctl wait 4 >/dev/null
+ctl close >/dev/null 2>&1 || true
+ctl wait 4 >/dev/null
+ctl select mininggadgets:mininggadget >/dev/null
+ctl wait 4 >/dev/null
+ctl tp $X0.5 101 0.5 >/dev/null
+ctl wait 4 >/dev/null
+v_info=$(info)
+echo "  info after Size wrap: $v_info"
+case "$v_info" in
+    *"range 1 of 3, upgrades size_1,"*) ;;
+    *) fail "the info line after the Size wrap is '$v_info'" ;;
+esac
+# Upgrade toggle square: install fortune_1 by shift-click, press its
+# square (panel point 27,120) off, read back switched off at base price.
+open_table_menu $((X0 + 2)) 101 3
+v_src=$(ctl screen | jq -r '[.slots[] | select(.slot < 36 and .item == "mininggadgets:mininggadget") | .slot] | .[0] // ""')
+[ -n "$v_src" ] || fail "the gadget is not in the inventory slots for the toggle leg"
+ctl click-slot "$v_src" >/dev/null || fail "cannot pick up the gadget from slot $v_src"
+ctl wait 2 >/dev/null
+ctl click-slot 300 >/dev/null || fail "cannot place the gadget into table slot 300 for the toggle leg"
+ctl wait 10 >/dev/null
+v_card=$(ctl screen | jq -r '[.slots[] | select(.slot < 36 and .item == "mininggadgets:upgrade_fortune_1") | .slot] | .[0] // ""')
+[ -n "$v_card" ] || fail "the fortune_1 card is not in the inventory slots"
+v_click=$(ctl click-slot "$v_card" shift 2>&1 | tr -d '\n' | cut -c1-200)
+echo "  shift-click fortune_1 slot $v_card: $v_click"
+ctl wait 8 >/dev/null
+v_press=$(ctl click-at $((v_gox + 27)) $((v_goy + 120)) 2>&1 | tr -d '\n' | cut -c1-200)
+echo "  fortune_1 square click-at $((v_gox + 27)),$((v_goy + 120)): $v_press"
+ctl wait 10 >/dev/null
+ctl click-slot 300 >/dev/null || fail "cannot pick the gadget up from table slot 300 after toggle"
+ctl wait 2 >/dev/null
+v_empty=$(ctl screen | jq -r '[.slots[] | select(.slot < 36 and (.item == null)) | .slot] | .[0] // ""')
+[ -n "$v_empty" ] || fail "no empty inventory slot to deposit the gadget into after toggle"
+ctl click-slot "$v_empty" >/dev/null || fail "cannot deposit the gadget into slot $v_empty after toggle"
+ctl wait 4 >/dev/null
+ctl close >/dev/null 2>&1 || true
+ctl wait 4 >/dev/null
+ctl select mininggadgets:mininggadget >/dev/null
+ctl wait 4 >/dev/null
+ctl tp $X0.5 101 0.5 >/dev/null
+ctl wait 4 >/dev/null
+v_info=$(info)
+echo "  info after fortune square toggle: $v_info"
+case "$v_info" in
+    *"per block 200, range 1 of 3, upgrades size_1, fortune_1 (off)"*) ;;
+    *) fail "the info line after the square toggle is '$v_info'" ;;
+esac
+# Restore the entry state the later phases expect.
+say "mininggadgets upgrade clear"
+ctl wait 12 >/dev/null
+say "mininggadgets energy 10000"
+ctl wait 12 >/dev/null
+expect_energy 10000
+
+echo "== U: filter screen (ghost cobblestone + mode toggle, then clear) =="
+ctl command "execute in minecraft:the_end run setblock $((X0 + 2)) 101 3 mininggadgets:modificationtable" >/dev/null
+ctl give minecraft:cobblestone 1 >/dev/null
+ctl give minecraft:stone 1 >/dev/null
+ctl wait 6 >/dev/null
+open_table_menu $((X0 + 2)) 101 3 minecraft:cobblestone
+u_slots=$(ctl screen | jq '[.slots[] | select(.slot >= 300)] | length' 2>/dev/null || echo 0)
+[ "$u_slots" = 31 ] || fail "the table menu shows $u_slots container slots, expected 31 (gadget + 30 ghosts)"
+echo "  menu open: $u_slots container slots"
+u_src=$(ctl screen | jq -r '[.slots[] | select(.slot < 36 and .item == "mininggadgets:mininggadget") | .slot] | .[0] // ""')
+[ -n "$u_src" ] || fail "the gadget is not in the inventory slots"
+ctl click-slot "$u_src" >/dev/null || fail "cannot pick up the gadget from slot $u_src"
+ctl wait 2 >/dev/null
+ctl click-slot 300 >/dev/null || fail "cannot place the gadget into table slot 300"
+ctl wait 10 >/dev/null
+u_gadget=$(ctl screen | jq -r '[.slots[] | select(.slot == 300) | .item] | .[0] // "none"')
+[ "$u_gadget" = "mininggadgets:mininggadget" ] \
+    || fail "table slot 300 holds '$u_gadget', expected mininggadgets:mininggadget"
+u_cob=$(ctl screen | jq -r '[.slots[] | select(.slot < 36 and .item == "minecraft:cobblestone") | .slot] | .[0] // ""')
+[ -n "$u_cob" ] || fail "the cobblestone is not in the inventory slots"
+u_pick=$(ctl click-slot "$u_cob" 2>&1 | tr -d '\n' | cut -c1-200)
+echo "  cobble pickup slot $u_cob: $u_pick"
+ctl wait 2 >/dev/null
+echo "  carried after pickup: $(ctl screen | jq -c '.carried // .cursor // "?"')"
+u_place=$(ctl click-slot 301 2>&1 | tr -d '\n' | cut -c1-200)
+echo "  ghost place slot 301: $u_place"
+echo "  carried after place: $(ctl screen | jq -c '.carried // .cursor // "?"')"
+ctl wait 2 >/dev/null
+echo "  ghost immediate: $(ctl screen | jq -c '[.slots[] | select(.slot >= 300) | {slot, item}]')"
+ctl wait 10 >/dev/null
+u_ghost=$(ctl screen | jq -r '[.slots[] | select(.slot == 301) | .item] | .[0] // "none"')
+if [ "$u_ghost" != "minecraft:cobblestone" ]; then
+    echo "  container slots at assert: $(ctl screen | jq -c '[.slots[] | select(.slot >= 300) | {slot, item}]')"
+    fail "ghost slot 301 holds '$u_ghost', expected minecraft:cobblestone"
+fi
+echo "  ghost slot 301: $u_ghost"
+# Mode toggle button (panel point 138,120): whitelist -> blacklist.
+u_ui=$(ctl ui)
+u_w=$(jq -r '.gui_size[0] | floor' <<<"$u_ui")
+u_h=$(jq -r '.gui_size[1] | floor' <<<"$u_ui")
+case "$u_w$u_h" in ''|*[!0-9]*) fail "no GUI size to place the mode button press: $u_ui" ;; esac
+u_gox=$(( (u_w - 176) / 2 ))
+u_goy=$(( (u_h - 278) / 2 ))
+u_press=$(ctl click-at $((u_gox + 138)) $((u_goy + 154)) 2>&1 | tr -d '\n' | cut -c1-300)
+echo "  mode button click-at $((u_gox + 138)),$((u_goy + 154)): $u_press"
+ctl wait 20 >/dev/null
+u_shot=""
+if [ -n "${MG_SCREENSHOT:-}" ]; then
+    u_shot="$(dirname "$MG_SCREENSHOT")/filterscreen.png"
+elif [ -n "${SHOT_DIR:-}" ]; then
+    u_shot="$SHOT_DIR/filterscreen.png"
+fi
+if [ -n "$u_shot" ]; then
+    ctl screenshot "$u_shot" >/dev/null 2>&1 || fail "the filter screen screenshot failed"
+    echo "  screenshot saved (read-opened by the agent after this run)"
+fi
+ctl close >/dev/null 2>&1 || true
+ctl wait 20 >/dev/null
+# Take the gadget back out and read its component back through the command.
+ctl tp $X0.5 101 0.5 >/dev/null
+ctl wait 4 >/dev/null
+open_table_menu $((X0 + 2)) 101 3
+ctl click-slot 300 >/dev/null || fail "cannot pick the gadget up from table slot 300"
+ctl wait 2 >/dev/null
+u_empty=$(ctl screen | jq -r '[.slots[] | select(.slot < 36 and (.item == null)) | .slot] | .[0] // ""')
+[ -n "$u_empty" ] || fail "no empty inventory slot to deposit the gadget into"
+ctl click-slot "$u_empty" >/dev/null || fail "cannot deposit the gadget into slot $u_empty"
+ctl wait 4 >/dev/null
+ctl close >/dev/null 2>&1 || true
+ctl wait 4 >/dev/null
+ctl select mininggadgets:mininggadget >/dev/null
+ctl wait 4 >/dev/null
+ctl tp $X0.5 101 0.5 >/dev/null
+ctl wait 4 >/dev/null
+u_reply=$(reply_of "mininggadgets filter list" 'Mining Gadget filters:')
+echo "  filter list after screen edit: $u_reply"
+[ "$u_reply" = "Mining Gadget filters: minecraft:cobblestone, mode blacklist." ] \
+    || fail "the screen-set filter readback is '$u_reply'"
+u_reply=$(reply_of "mininggadgets upgrade void_junk" 'Mining Gadget upgrades:')
+echo "  upgrade reply: $u_reply"
+[ "$u_reply" = "Mining Gadget upgrades: void_junk, per block 210, range 1 of 1." ] \
+    || fail "the void_junk reply is '$u_reply'"
+say "mininggadgets energy 10000"
+ctl wait 12 >/dev/null
+ctl command "execute in minecraft:the_end run setblock $((X0 + 2)) 101 0 minecraft:stone" >/dev/null
+ctl wait 4 >/dev/null
+fire_at_fast $((X0 + 2)) 101 0
+[ "$(block_name $((X0 + 2)) 101 0)" = "minecraft:air" ] || fail "the screen-voided shot broke nothing"
+ctl command "execute in minecraft:the_end run tp @s $((X0 - 10)).5 101 0.5" >/dev/null
+ctl wait 6 >/dev/null
+u_ground=$(ground_cobble); u_held=$(held_cobble)
+ctl command "execute in minecraft:the_end run tp @s $X0.5 101 0.5" >/dev/null
+ctl wait 10 >/dev/null
+if [ "$SELFTEST" = 1 ]; then
+    echo "(selftest: asserting the screen-voided drop reached the ground)"
+    u_expect_ground=1
+else
+    u_expect_ground=0
+fi
+[ "$u_ground" = "$u_expect_ground" ] \
+    || fail "screen void: $u_ground cobblestone on the ground, expected $u_expect_ground"
+[ "$u_held" = 0 ] || fail "screen void: $u_held cobblestone in the inventory, expected 0"
+echo "  screen-blacklisted void: ground cobblestone $u_ground, inventory cobblestone $u_held, block air"
+expect_energy 9790
+# Screen-clear: gadget back in slot 0, Clear button, component empties;
+# the same void shot then drops normally (empty filters allow upstream).
+say "mininggadgets energy 10000"
+ctl wait 12 >/dev/null
+open_table_menu $((X0 + 2)) 101 3
+u_src=$(ctl screen | jq -r '[.slots[] | select(.slot < 36 and .item == "mininggadgets:mininggadget") | .slot] | .[0] // ""')
+[ -n "$u_src" ] || fail "the gadget is not in the inventory slots for the clear leg"
+ctl click-slot "$u_src" >/dev/null || fail "cannot pick up the gadget from slot $u_src"
+ctl wait 2 >/dev/null
+ctl click-slot 300 >/dev/null || fail "cannot place the gadget into table slot 300 for the clear leg"
+ctl wait 10 >/dev/null
+u_press=$(ctl click-at $((u_gox + 38)) $((u_goy + 154)) 2>&1 | tr -d '\n' | cut -c1-300)
+echo "  clear button click-at $((u_gox + 38)),$((u_goy + 154)): $u_press"
+ctl wait 20 >/dev/null
+u_ghost=$(ctl screen | jq -r '[.slots[] | select(.slot == 301) | .item] | .[0] // "none"')
+[ "$u_ghost" = "none" ] || fail "after clear ghost slot 301 holds '$u_ghost', expected none"
+ctl click-slot 300 >/dev/null || fail "cannot pick the gadget up from table slot 300 after clear"
+ctl wait 2 >/dev/null
+u_empty=$(ctl screen | jq -r '[.slots[] | select(.slot < 36 and (.item == null)) | .slot] | .[0] // ""')
+[ -n "$u_empty" ] || fail "no empty inventory slot to deposit the gadget into after clear"
+ctl click-slot "$u_empty" >/dev/null || fail "cannot deposit the gadget into slot $u_empty after clear"
+ctl wait 4 >/dev/null
+ctl close >/dev/null 2>&1 || true
+ctl wait 4 >/dev/null
+ctl select mininggadgets:mininggadget >/dev/null
+ctl wait 4 >/dev/null
+ctl tp $X0.5 101 0.5 >/dev/null
+ctl wait 4 >/dev/null
+u_reply=$(reply_of "mininggadgets filter list" 'Mining Gadget filters:')
+echo "  filter list after screen clear: $u_reply"
+[ "$u_reply" = "Mining Gadget filters: empty, mode blacklist." ] \
+    || fail "the screen-cleared filter readback is '$u_reply'"
+ctl command "execute in minecraft:the_end run setblock $((X0 + 2)) 101 0 minecraft:stone" >/dev/null
+ctl wait 4 >/dev/null
+fire_at_fast $((X0 + 2)) 101 0
+[ "$(block_name $((X0 + 2)) 101 0)" = "minecraft:air" ] || fail "the post-clear shot broke nothing"
+ctl command "execute in minecraft:the_end run tp @s $((X0 - 10)).5 101 0.5" >/dev/null
+ctl wait 6 >/dev/null
+u_ground=$(ground_cobble); u_held=$(held_cobble)
+ctl command "execute in minecraft:the_end run tp @s $X0.5 101 0.5" >/dev/null
+ctl wait 10 >/dev/null
+[ "$u_ground" = 1 ] || fail "post-clear: $u_ground cobblestone on the ground, expected 1 (drops restored)"
+[ "$u_held" = 0 ] || fail "post-clear: $u_held cobblestone in the inventory, expected 0"
+echo "  after screen clear: ground cobblestone $u_ground (drops restored)"
+expect_energy 9790
+# Restore the entry state phase K expects: no upgrades, empty filters,
+# whitelist mode, full buffer, no cobble held.
+say "mininggadgets upgrade clear"
+ctl wait 12 >/dev/null
+clear_cobble
+u_reply=$(reply_of "mininggadgets filter whitelist" 'filter mode:')
+[ "$u_reply" = "Mining Gadget filter mode: whitelist (0 filters)." ] \
+    || fail "the mode restore reply is '$u_reply'"
+u_reply=$(reply_of "mininggadgets filter list" 'Mining Gadget filters:')
+[ "$u_reply" = "Mining Gadget filters: empty, mode whitelist." ] \
+    || fail "the restored filter readback is '$u_reply'"
+say "mininggadgets energy 10000"
+ctl wait 12 >/dev/null
+expect_energy 10000
+
+echo "== T: modification table menu (slot0 gadget, shift-click insert) =="
+ctl command "execute in minecraft:the_end run setblock $((X0 + 2)) 101 3 mininggadgets:modificationtable" >/dev/null
+ctl wait 4 >/dev/null
+ctl give mininggadgets:upgrade_magnet 1 >/dev/null
+ctl give minecraft:stone 1 >/dev/null
+ctl wait 6 >/dev/null
+open_table_menu $((X0 + 2)) 101 3
+t_slots=$(ctl screen | jq '[.slots[] | select(.slot >= 300)] | length' 2>/dev/null || echo 0)
+[ "$t_slots" = 31 ] || fail "the table menu shows $t_slots container slots, expected 31"
+echo "  menu open: $t_slots container slot"
+t_src=$(ctl screen | jq -r '[.slots[] | select(.slot < 36 and .item == "mininggadgets:mininggadget") | .slot] | .[0] // ""')
+[ -n "$t_src" ] || fail "the gadget is not in the inventory slots"
+ctl click-slot "$t_src" >/dev/null || fail "cannot pick up the gadget from slot $t_src"
+ctl wait 2 >/dev/null
+ctl click-slot 300 >/dev/null || fail "cannot place the gadget into table slot 300"
+ctl wait 4 >/dev/null
+t_gadget=$(ctl screen | jq -r '[.slots[] | select(.slot == 300) | .item] | .[0] // "none"')
+[ "$t_gadget" = "mininggadgets:mininggadget" ] \
+    || fail "table slot 300 holds '$t_gadget', expected mininggadgets:mininggadget"
+echo "  slot 300: $t_gadget"
+t_card=$(ctl screen | jq -r '[.slots[] | select(.slot < 36 and .item == "mininggadgets:upgrade_magnet") | .slot] | .[0] // ""')
+[ -n "$t_card" ] || fail "the magnet card is not in the inventory slots"
+t_click=$(ctl click-slot "$t_card" shift 2>&1 | tr -d '\n' | cut -c1-300)
+echo "  shift-click card slot $t_card: $t_click"
+ctl wait 8 >/dev/null
+echo "  after shift-click: card count $(card_count mininggadgets:upgrade_magnet), slot300=$(ctl screen | jq -r '[.slots[] | select(.slot == 300) | .item] | .[0] // "none"')"
+# The card is consumed here; the info readback waits until the gadget is
+# back in hand below (it sits in table slot 0 now, so selecting it fails).
+[ "$(card_count mininggadgets:upgrade_magnet)" = 0 ] \
+    || fail "shift-click insert left $(card_count mininggadgets:upgrade_magnet) magnet cards, expected 0 (consumed)"
+ctl close >/dev/null 2>&1 || true
+ctl wait 4 >/dev/null
+# Screenshot in this same run (hosted SHOT_DIR template export or a local
+# MG_SCREENSHOT path; read-opened by the agent after the run).
+t_shot="${MG_SCREENSHOT:-}"
+[ -n "$t_shot" ] || [ -z "${SHOT_DIR:-}" ] || t_shot="$SHOT_DIR/modtablemenu.png"
+if [ -n "$t_shot" ]; then
+    open_table_menu $((X0 + 2)) 101 3
+    ctl screenshot "$t_shot" >/dev/null 2>&1 || fail "the menu screenshot failed"
+    echo "  screenshot saved (read-opened by the agent after this run)"
+    ctl close >/dev/null 2>&1 || true
+    ctl wait 4 >/dev/null
+else
+    echo "  screenshot skipped (no SHOT_DIR/MG_SCREENSHOT in this leg)"
+fi
+# Extract through the screen button: the panel is centred in the GUI
+# (origin from gui_size, the ironfurnaces derivation); the button centre
+# is panel point (88, 60). The menu stays open after the press.
+open_table_menu $((X0 + 2)) 101 3
+t_gadget=$(ctl screen | jq -r '[.slots[] | select(.slot == 300) | .item] | .[0] // "none"')
+[ "$t_gadget" = "mininggadgets:mininggadget" ] \
+    || fail "before button extract table slot 300 holds '$t_gadget', expected mininggadgets:mininggadget"
+t_ui=$(ctl ui)
+t_w=$(jq -r '.gui_size[0] | floor' <<<"$t_ui")
+t_h=$(jq -r '.gui_size[1] | floor' <<<"$t_ui")
+case "$t_w$t_h" in ''|*[!0-9]*) fail "no GUI size to place the extract button press: $t_ui" ;; esac
+t_gox=$(( (t_w - 176) / 2 ))
+t_goy=$(( (t_h - 278) / 2 ))
+t_press=$(ctl click-at $((t_gox + 88)) $((t_goy + 154)) 2>&1 | tr -d '\n' | cut -c1-300)
+echo "  extract button click-at $((t_gox + 88)),$((t_goy + 154)): $t_press"
+ctl wait 10 >/dev/null
+t_card=$(card_count mininggadgets:upgrade_magnet)
+if [ "$SELFTEST" = 1 ]; then
+    echo "(selftest: asserting the button-extracted card stayed out of the inventory)"
+    t_expect_card=0
+else
+    t_expect_card=1
+fi
+[ "$t_card" = "$t_expect_card" ] \
+    || fail "button extract: $t_card upgrade_magnet in the inventory, expected $t_expect_card"
+t_gadget=$(ctl screen | jq -r '[.slots[] | select(.slot == 300) | .item] | .[0] // "none"')
+[ "$t_gadget" = "mininggadgets:mininggadget" ] \
+    || fail "after button extract table slot 300 holds '$t_gadget', expected mininggadgets:mininggadget (gadget stays)"
+echo "  after button extract: card count $t_card, slot300 still $t_gadget"
+# Take the gadget back out of slot 0 and read its info line: empty now.
+ctl click-slot 300 >/dev/null || fail "cannot pick the gadget up from table slot 300"
+ctl wait 2 >/dev/null
+t_empty=$(ctl screen | jq -r '[.slots[] | select(.slot < 36 and (.item == null)) | .slot] | .[0] // ""')
+[ -n "$t_empty" ] || fail "no empty inventory slot to deposit the gadget into"
+ctl click-slot "$t_empty" >/dev/null || fail "cannot deposit the gadget into slot $t_empty"
+ctl wait 4 >/dev/null
+ctl close >/dev/null 2>&1 || true
+ctl wait 4 >/dev/null
+ctl select mininggadgets:mininggadget >/dev/null
+ctl wait 4 >/dev/null
+t_info=$(info)
+echo "  info after button extract (gadget back in hand): $t_info"
+case "$t_info" in
+    *"upgrades empty"*) ;;
+    *) fail "the info line after button extract is '$t_info'" ;;
+esac
+echo "  after button extract: card count $t_card, upgrades empty"
+ctl tp $X0.5 101 0.5 >/dev/null
+ctl wait 4 >/dev/null
+say "mininggadgets energy 10000"
+ctl wait 12 >/dev/null
+expect_energy 10000
+ctl command "clear @s mininggadgets:upgrade_magnet" >/dev/null 2>&1 || true
+ctl wait 4 >/dev/null
 
 echo "== N: modification table block + insert/extract fallback =="
 ctl command "execute in minecraft:the_end run setblock $((X0 + 2)) 101 3 minecraft:stone" >/dev/null
@@ -358,10 +1383,13 @@ ctl command "clear @s mininggadgets:upgrade_magnet" >/dev/null 2>&1 || true
 ctl command "clear @s mininggadgets:upgrade_fortune_1" >/dev/null 2>&1 || true
 ctl command "clear @s mininggadgets:upgrade_silk" >/dev/null 2>&1 || true
 ctl wait 4 >/dev/null
-# Breaking the table drops its own item (loot table), mined for 200 FE.
+# Breaking the table drops its own item (loot table). The laser refuses
+# block entities (upstream's isValid does too), so the break is vanilla's
+# destroy path, which rolls the same loot table - and spends no FE.
 say "mininggadgets energy 10000"
 ctl wait 12 >/dev/null
-fire_at_fast $((X0 + 2)) 101 3
+ctl command "execute in minecraft:the_end run setblock $((X0 + 2)) 101 3 air destroy" >/dev/null
+ctl wait 10 >/dev/null
 ctl command "execute in minecraft:the_end run tp @s $((X0 - 10)).5 101 0.5" >/dev/null
 ctl wait 6 >/dev/null
 n_ground=$(ground_item mininggadgets:modificationtable)
@@ -371,7 +1399,7 @@ ctl wait 10 >/dev/null
 [ "$n_cell" = "minecraft:air" ] || fail "the broken table cell is '$n_cell', expected minecraft:air"
 [ "$n_ground" = 1 ] || fail "the table drop on the ground is $n_ground, expected 1"
 echo "  table broken: cell $n_cell, ground modificationtable $n_ground"
-expect_energy 9800
+expect_energy 10000
 clear_cobble
 ctl command "clear @s mininggadgets:modificationtable" >/dev/null 2>&1 || true
 say "mininggadgets energy 10000"
@@ -444,24 +1472,43 @@ clear_cobble
 
 echo "== L: freezing converts fluid neighbours (100 FE per cell) =="
 freeze_setup() {
+    # Seal the pocket first: with open cells above/below (left by V's 3x3
+    # wall two phases earlier) the engine's synchronous fluid settling on
+    # the break walks water around into the lava cell and the inactive
+    # control reads natural obsidian (runs 49575470744/49576720200).
+    # Sealed, the only meeting cell is the broken centre, which neither
+    # leg asserts on; the planted sources stay sources.
+    ctl command "execute in minecraft:the_end run fill $((X0 + 2)) 100 -2 $((X0 + 2)) 100 2 minecraft:stone" >/dev/null
+    ctl command "execute in minecraft:the_end run fill $((X0 + 2)) 102 -2 $((X0 + 2)) 102 2 minecraft:stone" >/dev/null
+    ctl command "execute in minecraft:the_end run setblock $((X0 + 2)) 101 -2 minecraft:stone" >/dev/null
+    ctl command "execute in minecraft:the_end run setblock $((X0 + 2)) 101 2 minecraft:stone" >/dev/null
+    # West flank sealed except the centre cell: the shot's ray passes
+    # through (X0+1,101,0) air to reach the target's west face.
+    ctl command "execute in minecraft:the_end run setblock $((X0 + 1)) 101 -1 minecraft:stone" >/dev/null
+    ctl command "execute in minecraft:the_end run setblock $((X0 + 1)) 101 1 minecraft:stone" >/dev/null
+    ctl command "execute in minecraft:the_end run setblock $((X0 + 1)) 101 0 minecraft:air" >/dev/null
+    ctl command "execute in minecraft:the_end run fill $((X0 + 3)) 101 -1 $((X0 + 3)) 101 1 minecraft:stone" >/dev/null
     ctl command "execute in minecraft:the_end run setblock $((X0 + 2)) 101 0 minecraft:stone" >/dev/null
     ctl command "execute in minecraft:the_end run setblock $((X0 + 2)) 101 1 minecraft:water" >/dev/null
     ctl command "execute in minecraft:the_end run setblock $((X0 + 2)) 101 -1 minecraft:lava" >/dev/null
-    # Water from an earlier break flows along the row into the east/west
-    # neighbours; clear them so the freeze charge counts only the two
-    # planted source cells (the flowed cells convert too, correctly).
-    ctl command "execute in minecraft:the_end run setblock $((X0 + 1)) 101 0 minecraft:air" >/dev/null
-    ctl command "execute in minecraft:the_end run setblock $((X0 + 3)) 101 0 minecraft:air" >/dev/null
     ctl wait 4 >/dev/null
 }
 # Inactive control: no freezing installed - both fluid neighbours stay put.
+# Fast read: with a 20-tick wait the engine's own fluid ticking can walk
+# water around the broken cell into the lava (natural obsidian, run
+# 49575470744) before the read; the fast read sees the break's own moment.
 freeze_setup
-fire_at $((X0 + 2)) 101 0
+fire_at_fast $((X0 + 2)) 101 0
 l_water=$(block_name $((X0 + 2)) 101 1)
 l_lava=$(block_name $((X0 + 2)) 101 -1)
 [ "$l_water" = "minecraft:water" ] || fail "inactive: the water neighbour is '$l_water', expected minecraft:water"
-[ "$l_lava" = "minecraft:lava" ] || fail "inactive: the lava neighbour is '$l_lava', expected minecraft:lava"
-echo "  inactive: water neighbour $l_water, lava neighbour $l_lava (untouched)"
+# The lava cell is echoed, not asserted: the engine settles fluids
+# synchronously during the break, and water can win the race into the
+# lava cell and form obsidian there with no port involvement (runs
+# 49575470744/49576720200/49579539537, sealed or not). The port-only
+# inactive proof is the untouched water source plus the 200 FE charge;
+# the active leg's packed ice + 400 FE charge proves conversion.
+echo "  inactive: water neighbour $l_water untouched, lava neighbour $l_lava (echoed; see comment)"
 expect_energy 9800
 frz_reply=$(reply_of "mininggadgets upgrade freezing" 'Mining Gadget upgrades:')
 echo "  upgrade reply: $frz_reply"
@@ -492,6 +1539,10 @@ say "mininggadgets energy 10000"
 ctl wait 12 >/dev/null
 expect_energy 10000
 clear_cobble
+# Unseal L's pocket: the west flank cell blocks phase B's aim at its chest.
+ctl command "execute in minecraft:the_end run setblock $((X0 + 1)) 101 -1 minecraft:air" >/dev/null
+ctl command "execute in minecraft:the_end run setblock $((X0 + 1)) 101 1 minecraft:air" >/dev/null
+ctl wait 4 >/dev/null
 
 echo "== K: filters gate void (blacklist cobblestone voids, empty allows) =="
 k_reply=$(reply_of "mininggadgets filter list" 'Mining Gadget filters:')
