@@ -1,0 +1,14 @@
+{
+  "template": "minecraft:barrel",
+  "properties": {
+    "hardness": -1.0,
+    "explosion_resistance": 3600000.0,
+    "requires_tool": false,
+    "render_shape": "INVISIBLE",
+    "occludes": false
+  },
+  "default_state": {
+    "facing": "north"
+  },
+  "item": false
+}

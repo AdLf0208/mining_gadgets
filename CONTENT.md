@@ -44,7 +44,15 @@ them, and diff the result: it reproduces all 154 files byte for byte. The jar is
   item id is the upgrade.
 - `data/mininggadgets/horizon/creative_tab/main.json` — upstream's tab is code;
   one tab with the three gadgets and the 24 cards.
-- `data/c/tags/item/*.json` — the nine convention tags the recipes name
+- `data/mininggadgets/horizon/block/minerslight.json` and
+  `data/mininggadgets/horizon/block/modificationtable.json` - the light block
+  (vanilla `light` template, level 14) and the table (vanilla `barrel`
+  template, one-slot container).
+- `data/mininggadgets/horizon/block/renderblock.json` - the ghost block: a
+  shapeless, unbreakable, invisible block on vanilla's `air` template, whose
+  block entity draws whatever original block the countdown covered (written for
+  the ghost slice; the jar's own renderblock assets are not carried).
+- `data/c/tags/item/*.json` - the nine convention tags the recipes name
   (`dusts/redstone`, `ender_pearls`, `gems/diamond`, `gems/lapis`,
   `glass_panes`, `ingots/gold`, `ingots/iron`, `nether_stars`, `slimeballs`) as
   their vanilla items. The prepared 26.3 root ships no `data/c/` tags, and an
@@ -53,9 +61,10 @@ them, and diff the result: it reproduces all 154 files byte for byte. The jar is
 
 ## Deliberately not carried
 
-- The blocks: `modificationtable` (the upgrade UI), `minerslight` and
-  `renderblock` (the ghost block the laser draws). All three are slice-2 work
-  with their block entities, menus and renderers.
+- The blocks `modificationtable` and `minerslight` as *jar* assets: both are
+  declared from vanilla templates instead (see above), and `renderblock` is
+  declared for its block entity only - the ghost draws the original block, not
+  the jar's own renderblock texture.
 - `data/mininggadgets/advancement/**` (recipe unlocks), the `projecte` tag and
-  the two `minecraft` block tags that name blocks this slice does not have.
+  the two `minecraft` block tags that name blocks this port does not have.
 - The `olf_textures/` legacy sprite set, which no 1.18.8 model names.

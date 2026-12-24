@@ -17,15 +17,27 @@ use std::convert::Infallible;
 
 use mod_api::{
     BlockFace, ClientHost, Compound, EnergyHandler, Flow, GameMode, Hand, Host, HostBlockStates,
-    HostSide, HostTransaction, InteractionResult, ItemPlace, ItemStack, LevelRef, PlayerRef,
-    RightClickBlockEvent, ServerHost, Tag, Text, TooltipEvent, Transaction, UseItemEvent,
+    HostSide, HostTransaction, IPayloadContext, InteractionResult, ItemPlace, ItemStack, LevelRef,
+    PayloadBytes, PayloadId, PlayerRef, Registrar, RightClickBlockEvent,
+    ScreenMouseButtonPressedPreEvent, ScreenRenderPostEvent, ServerHost, Tag, Text, TooltipEvent,
+    Transaction, UseItemEvent,
 };
 
 use crate::runtime::{
-    Candidate, FREEZE_COST, FreezeOutcome, LIGHT_COST, MIN_BEAM_RANGE, Pos, SizeMode, UpgradeEntry,
-    affordable, bar_damage_for, break_ticks, capacity, clamp_range, collect, cost_per_block,
-    facing_from_yaw, freeze_outcome, freezing_active, is_valid, light_cell, light_placer_active,
-    light_places, max_range, reserve, tier,
+    BreakStyle, Candidate, FREEZE_COST, FREEZE_DELAY_MAX, FREEZE_DELAY_MIN, FreezeOutcome,
+    LASER_INNER_DEFAULT, LASER_OUTER_DEFAULT, LIGHT_COST, MIN_BEAM_RANGE, Pos,
+    SETTINGS_BEAM_SLIDER, SETTINGS_FREEZE_SLIDER, SETTINGS_MODE_RECT, SETTINGS_PANEL,
+    SETTINGS_PRECISION_RECT, SETTINGS_VISUALS_RECT, SettingsPress, SizeMode, TOGGLEABLE_UPGRADES,
+    UpgradeEntry, VISUALS_BACK_RECT, VISUALS_BREAK_RECT, VISUALS_SLIDERS, VisualPress, affordable,
+    bar_damage_for, beam_from_slider, beam_max_range, beam_press_at, beam_slider_x, break_style,
+    break_style_int, break_style_label, break_ticks, capacity, clamp_range, collect,
+    cost_per_block, energy_after_extract, energy_after_insert, facing_from_yaw, freeze_from_slider,
+    freeze_outcome, freeze_press_at, freeze_slider_x, freezing_active, is_valid, light_cell,
+    light_placer_active, light_places, max_range, reserve, settings_apply, settings_payload,
+    settings_precision_label, settings_press_at, settings_press_from_payload, settings_size_label,
+    settings_square_rect, tier, upgrade_toggle_state, visual_from_slider, visual_payload,
+    visual_press_at, visual_press_from_payload, visual_slider, visual_slider_x, visual_value,
+    visual_with,
 };
 
 /// The three gadget tiers of the jar, all the same item class upstream.
@@ -39,6 +51,23 @@ pub(crate) const GADGETS: [&str; 3] = [
 pub(crate) const UPGRADES: &str = "mininggadgets:upgrades";
 /// The gadget's chosen mining range (`MiningProperties.RANGE`).
 pub(crate) const RANGE: &str = "mininggadgets:range";
+/// The gadget's beam range (`MiningProperties.getBeamRange`, default 5).
+pub(crate) const BEAM_RANGE: &str = "mininggadgets:beam_range";
+/// The gadget's plane shape (`MiningProperties.SizeMode`, default auto).
+pub(crate) const SIZE_MODE: &str = "mininggadgets:size_mode";
+/// The gadget's precision flag (`MiningProperties.PRECISION_MODE`, default
+/// off): a held use ends after one plane while it is on.
+pub(crate) const PRECISION: &str = "mininggadgets:precision";
+/// The gadget's freeze delay (`MiningProperties.FREEZE_DELAY`, default 0):
+/// the ghost idle timeout the sweep reads, 0 keeping its ten-tick default.
+pub(crate) const FREEZE_DELAY: &str = "mininggadgets:freeze_delay";
+/// The laser's outer colour (`MiningProperties.COLOR_RED/GREEN/BLUE`,
+/// packed `0xRRGGBB`; absent is upstream's pure red).
+pub(crate) const COLOR_OUTER: &str = "mininggadgets:color_outer";
+/// The laser's inner colour (`COLOR_*_INNER`; absent is white).
+pub(crate) const COLOR_INNER: &str = "mininggadgets:color_inner";
+/// The ghost break style (`MiningProperties.BREAK_TYPE`; absent is shrink).
+pub(crate) const BREAK_TYPE: &str = "mininggadgets:break_type";
 /// The FE buffer's key inside `minecraft:custom_data`, the shape API 307 wrote.
 pub(crate) const ENERGY: &str = "horizon_energy";
 /// The component every one of those keys lives in.
@@ -156,6 +185,126 @@ pub(crate) fn write_range(data: &mut Compound, range: i32) {
     }
 }
 
+/// The beam range the gadget carries (`MiningProperties.getBeamRange`),
+/// [`MIN_BEAM_RANGE`] by default, clamped to the maximum its installed size
+/// tier allows (`UpgradeTools.getMaxBeamRange`).
+pub(crate) fn read_beam_range(data: &Compound) -> i32 {
+    let max = crate::runtime::beam_max_range(&read_upgrades(data));
+    let beam = match data.get(&BEAM_RANGE.into()) {
+        Some(Tag::Int(beam)) => *beam,
+        _ => MIN_BEAM_RANGE,
+    };
+    beam.clamp(1, max.max(1))
+}
+
+/// Write the beam range; the default removes the key, as `write_range` does.
+pub(crate) fn write_beam_range(data: &mut Compound, beam: i32) {
+    if beam == MIN_BEAM_RANGE {
+        data.remove(&BEAM_RANGE.into());
+    } else {
+        data.insert(BEAM_RANGE.into(), Tag::Int(beam));
+    }
+}
+
+/// The plane shape the gadget carries (`MiningProperties.getSizeMode`),
+/// [`SizeMode::Auto`] when absent or unknown.
+pub(crate) fn read_size_mode(data: &Compound) -> SizeMode {
+    match data.get(&SIZE_MODE.into()) {
+        Some(Tag::String(name)) => SizeMode::from_name(&name.to_string_lossy()).unwrap_or_default(),
+        _ => SizeMode::Auto,
+    }
+}
+
+/// Write the plane shape; the default removes the key, as `write_range` does.
+pub(crate) fn write_size_mode(data: &mut Compound, mode: SizeMode) {
+    if mode == SizeMode::Auto {
+        data.remove(&SIZE_MODE.into());
+    } else {
+        data.insert(SIZE_MODE.into(), Tag::String(mode.name().into()));
+    }
+}
+
+/// The precision flag the gadget carries (`MiningProperties.getPrecisionMode`,
+/// false when absent): while it is on, a held use stops after one plane.
+pub(crate) fn read_precision(data: &Compound) -> bool {
+    matches!(data.get(&PRECISION.into()), Some(Tag::Byte(byte)) if *byte != 0)
+}
+
+/// Write the precision flag; off removes the key, as `write_range` does for 1.
+pub(crate) fn write_precision(data: &mut Compound, precision: bool) {
+    if precision {
+        data.insert(PRECISION.into(), Tag::Byte(1));
+    } else {
+        data.remove(&PRECISION.into());
+    }
+}
+
+/// The freeze delay the gadget carries (`MiningProperties.getFreezeDelay`),
+/// 0 by default, clamped to the slider's range.
+pub(crate) fn read_freeze_delay(data: &Compound) -> i32 {
+    match data.get(&FREEZE_DELAY.into()) {
+        Some(Tag::Int(delay)) => (*delay).clamp(FREEZE_DELAY_MIN, FREEZE_DELAY_MAX),
+        _ => 0,
+    }
+}
+
+/// Write the freeze delay; the default removes the key, as `write_range` does.
+pub(crate) fn write_freeze_delay(data: &mut Compound, delay: i32) {
+    match delay.clamp(FREEZE_DELAY_MIN, FREEZE_DELAY_MAX) {
+        0 => {
+            data.remove(&FREEZE_DELAY.into());
+        }
+        delay => {
+            data.insert(FREEZE_DELAY.into(), Tag::Int(delay));
+        }
+    }
+}
+
+/// The (outer, inner) laser colours the gadget carries, upstream's defaults
+/// when absent.
+pub(crate) fn read_colours(data: &Compound) -> (i32, i32) {
+    let read = |key: &str, default: i32| match data.get(&key.into()) {
+        Some(Tag::Int(packed)) => *packed & 0x00FF_FFFF,
+        _ => default,
+    };
+    (
+        read(COLOR_OUTER, LASER_OUTER_DEFAULT),
+        read(COLOR_INNER, LASER_INNER_DEFAULT),
+    )
+}
+
+/// Write the laser colours; each default removes its key.
+pub(crate) fn write_colours(data: &mut Compound, outer: i32, inner: i32) {
+    for (key, value, default) in [
+        (COLOR_OUTER, outer, LASER_OUTER_DEFAULT),
+        (COLOR_INNER, inner, LASER_INNER_DEFAULT),
+    ] {
+        let value = value & 0x00FF_FFFF;
+        if value == default {
+            data.remove(&key.into());
+        } else {
+            data.insert(key.into(), Tag::Int(value));
+        }
+    }
+}
+
+/// The ghost break style the gadget carries, shrink when absent.
+pub(crate) fn read_break_style(data: &Compound) -> BreakStyle {
+    match data.get(&BREAK_TYPE.into()) {
+        Some(Tag::Int(value)) => break_style(*value),
+        _ => BreakStyle::Shrink,
+    }
+}
+
+/// Write the break style; shrink removes the key.
+pub(crate) fn write_break_style(data: &mut Compound, style: BreakStyle) {
+    if style == BreakStyle::Shrink {
+        data.remove(&BREAK_TYPE.into());
+    } else {
+        data.insert(BREAK_TYPE.into(), Tag::Int(break_style_int(style)));
+    }
+}
+
 /// The FE one gadget holds: the int `horizon_energy`, 0 when it holds none,
 /// clamped to the capacity its installed battery tier sets.
 pub(crate) fn energy_of(data: &Compound) -> i32 {
@@ -205,7 +354,13 @@ pub(crate) struct Sight {
     pub(crate) cost: i32,
     pub(crate) range: i32,
     pub(crate) max_range: i32,
+    pub(crate) beam: i32,
+    pub(crate) mode: SizeMode,
+    pub(crate) precision: bool,
     pub(crate) upgrades: Vec<UpgradeEntry>,
+    pub(crate) outer: i32,
+    pub(crate) inner: i32,
+    pub(crate) break_style: BreakStyle,
     pub(crate) time: i64,
 }
 
@@ -218,28 +373,44 @@ impl Sight {
     /// The same, from the component data alone (what the tests can build).
     fn of_data(data: &Compound, time: i64) -> Self {
         let upgrades = read_upgrades(data);
+        let (outer, inner) = read_colours(data);
         Self {
             energy: energy_of(data),
             cost: cost_per_block(&upgrades),
             range: clamp_range(read_range(data).min(max_range(&upgrades))),
             max_range: max_range(&upgrades),
+            beam: read_beam_range(data),
+            mode: read_size_mode(data),
+            precision: read_precision(data),
             upgrades,
+            outer,
+            inner,
+            break_style: read_break_style(data),
             time,
         }
     }
 
-    /// The report line. Its text is the retired bundle's, so the assertions the
-    /// in-game check makes still match.
+    /// The report line. Its text is the retired bundle's, extended with the
+    /// beam range the settings slider writes, the plane shape the Mode
+    /// button cycles, the precision flag its button flips, and (at the end,
+    /// so earlier matchers keep working) the laser colours and break style
+    /// the visuals page edits.
     pub(crate) fn line(&self) -> String {
         format!(
-            "Mining Gadget: {}/{} FE, per block {}, range {} of {}, upgrades {}, t={}",
+            "Mining Gadget: {}/{} FE, per block {}, range {} of {}, upgrades {}, beam {}, mode {}, precision {}, t={}, colors {:06X}/{:06X}, break {}",
             self.energy,
             capacity(&self.upgrades),
             self.cost,
             self.range,
             self.max_range,
             upgrades_summary(&self.upgrades),
-            self.time
+            self.beam,
+            self.mode.name(),
+            if self.precision { "on" } else { "off" },
+            self.time,
+            self.outer,
+            self.inner,
+            break_style_label(self.break_style)
         )
     }
 }
@@ -249,7 +420,7 @@ impl Sight {
 // ---------------------------------------------------------------------------
 
 /// The `minecraft:custom_data` compound of `stack`, empty when it carries none.
-fn custom_data_of(stack: &ItemStack) -> Compound {
+pub(crate) fn custom_data_of(stack: &ItemStack) -> Compound {
     match data_value(stack) {
         Some(Tag::Compound(data)) => data,
         _ => Compound::new(),
@@ -268,7 +439,7 @@ fn data_value(stack: &ItemStack) -> Option<Tag> {
 /// Replace `stack`'s `minecraft:custom_data` with `data` (removed when empty),
 /// keeping every other component: the 0.1.0 `set_other` wrote one key, so the
 /// keys beside it must survive.
-fn write_custom_data(stack: &mut ItemStack, data: Compound) {
+pub(crate) fn write_custom_data(stack: &mut ItemStack, data: Compound) {
     let mut patch = Compound::new();
     if data.is_empty() {
         let removal = format!("!{CUSTOM_DATA}");
@@ -658,6 +829,11 @@ fn is_game_master_block(id: &str) -> bool {
 
 /// The block at `pos`, as the pure target rules take it.
 fn candidate(host: &mut dyn ServerHost, level: LevelRef, pos: Pos) -> Candidate {
+    // A standing ghost is judged as the block it stands for, never as itself
+    // (a block entity with no hardness would drop out of the plane).
+    if let Some(original) = ghost_original(host, level, pos) {
+        return original;
+    }
     let Some(state) = level.block_state(&*host, pos) else {
         // Not loaded, out of height: nothing a player could mine.
         return Candidate {
@@ -693,9 +869,36 @@ fn candidate(host: &mut dyn ServerHost, level: LevelRef, pos: Pos) -> Candidate 
     }
 }
 
+/// The candidate a standing ghost stands for: the original block's own rules
+/// (hardness, water, door), read from the state saved at placement, not from
+/// the stand-in. None when no ghost stands there.
+fn ghost_original(host: &mut dyn ServerHost, level: LevelRef, pos: Pos) -> Option<Candidate> {
+    let holds = level
+        .block(&*host, pos)
+        .is_some_and(|block| block.id(&*host) == crate::ghost::GHOST_BLOCK);
+    if !holds {
+        return None;
+    }
+    let (state, id) = {
+        let ghosts = GHOSTS.lock().expect("ghosts are never poisoned");
+        let ghost = ghosts.get(&(level, pos))?;
+        (ghost.state, ghost.id.clone())
+    };
+    let states = host.block_states();
+    let waterlogged = state.property(&states, "waterlogged").ok().flatten() == Some("true");
+    Some(Candidate {
+        air: false,
+        fluid: waterlogged,
+        waterlogged,
+        hardness: states.destroy_speed(state).unwrap_or(-1.0),
+        block_entity: false,
+        door: id.ends_with("_door"),
+    })
+}
+
 /// A face as the unit vector the pure plane rules take (`BlockFace` is the
 /// enum, `Direction`'s normal is what `MiningCollect.collect` reads).
-fn face_vector(face: BlockFace) -> Pos {
+pub(crate) fn face_vector(face: BlockFace) -> Pos {
     match face {
         BlockFace::Down => [0, -1, 0],
         BlockFace::Up => [0, 1, 0],
@@ -766,7 +969,8 @@ fn fire(host: &mut dyn ServerHost, player: PlayerRef, hand: Hand, start: Pos, fa
     let Some(level) = player.level(&*host) else {
         return;
     };
-    let targets: Vec<(Pos, f32)> = collect(start, face, facing, range, SizeMode::Auto, player_y)
+    let size_mode = read_size_mode(&data);
+    let targets: Vec<(Pos, f32)> = collect(start, face, facing, range, size_mode, player_y)
         .into_iter()
         .filter_map(|pos| {
             let candidate = candidate(host, level, pos);
@@ -778,6 +982,11 @@ fn fire(host: &mut dyn ServerHost, player: PlayerRef, hand: Hand, start: Pos, fa
             attempt_light_place(host, level, &place, start, face, range, facing);
         }
         return;
+    }
+    // Every route ends a ghost's countdown here (the held tick, the press pulse
+    // and the air ray): put the original block back before anything breaks.
+    for (pos, _) in &targets {
+        ghost_restore(host, level, *pos);
     }
     let energy = energy_of(&data);
     if energy < reserve(&upgrades, range) {
@@ -838,36 +1047,602 @@ fn fire(host: &mut dyn ServerHost, player: PlayerRef, hand: Hand, start: Pos, fa
     let _ = player.set_item_cooldown(host, &group, ticks);
 }
 
-/// `Hooks::right_click_block`: a held gadget fires at the aimed face and the
-/// click is consumed *before* the block's own use, so a lever or a door in front
-/// of the gadget is not also toggled by the shot. The retired bundle cancelled
-/// with a success, which is what `cancellation_result` says here.
+/// `Hooks::right_click_block`: a held gadget fires at the block the beam-clipped
+/// looking-at ray reaches, and the click is consumed *before* the block's own
+/// use, so a lever or a door in front of the gadget is not also toggled by the
+/// shot. The retired bundle cancelled with a success, which is what
+/// `cancellation_result` says here.
 pub(crate) fn right_click(host: HostSide<'_>, event: &mut RightClickBlockEvent<'_>) -> Flow {
     let pos = event.click.pos;
-    let face = event.click.hit.face;
     let hand = event.click.hand;
     let uuid = event.click.player;
-    let held = match host {
+    match host {
         HostSide::Server(host) => {
             let held = event
                 .click
                 .stack
                 .is_some_and(|stack| is_gadget(&stack.item().id(&*host)));
-            if held && let Some(player) = host.player(uuid) {
-                fire(host, player, hand, pos, face);
+            if !held {
+                return Flow::Continue;
             }
-            held
+            // Sneak-use opens the settings screen (upstream's shift branch);
+            // the server claims the click so no use (and no laser) starts.
+            if sneaking_server(host, uuid) {
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
+            if let Some(player) = host.player(uuid)
+                && pulse_allowed(host, player)
+            {
+                // The pulse fired. With precision on this is the slice's one
+                // plane: the use ends (upstream stops it after the countdown)
+                // instead of accumulating toward a second. Otherwise start
+                // the use so held ticks accumulate toward the next block
+                // (on_use_tick). Repeat presses while held skip the pulse
+                // above.
+                let precision = event
+                    .click
+                    .stack
+                    .is_some_and(|stack| read_precision(&custom_data_of(stack)));
+                // Upstream's use tick ray-casts the beam range before it
+                // collects (`MiningGadget.java:422-427`), so the click's own
+                // (block-reach) hit is only the trigger: a block beyond the
+                // beam fires nothing.
+                let beam = event
+                    .click
+                    .stack
+                    .map_or(crate::runtime::MIN_BEAM_RANGE, |stack| {
+                        read_beam_range(&custom_data_of(stack))
+                    });
+                let beam_hit = player
+                    .entity()
+                    .pick(&*host, f64::from(beam))
+                    .filter(|hit| !hit.miss)
+                    .map(|hit| (hit.block, face_vector(hit.face)));
+                let fired = crate::runtime::beam_click_target(pos, beam_hit);
+                if let Some((block, face)) = fired {
+                    fire(host, player, hand, block, face);
+                }
+                if fired.is_some() && crate::runtime::precision_stops(precision, true) {
+                    stop_precision_use(host, player);
+                } else if let Some(living) = host.living(player.entity()) {
+                    let _ = living.start_using_item(&mut *host, hand);
+                }
+            }
+            *event.cancellation_result = InteractionResult::Success;
+            Flow::Cancel
         }
-        HostSide::Client(host) => event
-            .click
-            .stack
-            .is_some_and(|stack| is_gadget(&stack.item().id(host))),
-    };
-    if !held {
-        return Flow::Continue;
+        HostSide::Client(host) => {
+            let held = event
+                .click
+                .stack
+                .is_some_and(|stack| is_gadget(&stack.item().id(host)));
+            if !held {
+                return Flow::Continue;
+            }
+            if sneaking_client(host) {
+                if let Some(stack) = event.click.stack {
+                    open_settings(host, stack);
+                }
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
+            // Client prediction continues so the held use (and with it the
+            // beam's in-use gate) starts on this side; the server claim stays
+            // authoritative for the shot itself.
+            Flow::Continue
+        }
     }
-    *event.cancellation_result = InteractionResult::Success;
-    Flow::Cancel
+}
+
+/// Per-player held-use dig accumulation (centre block, ticks counted),
+/// keyed by player UUID. Cleared targets restart the count (see
+/// `runtime::dig_step`); stale entries sit harmlessly until the same
+/// player uses a gadget again.
+type DigState = std::sync::Mutex<std::collections::HashMap<u128, (Option<Pos>, u32)>>;
+
+static DIG_STATE: std::sync::LazyLock<DigState> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Players whose gadget use is currently running (press pulse fired,
+/// use started), mapped to the game time of the last press pulse or
+/// repeat. A held mouse re-sends block uses at this pin (measured:
+/// the obsidian behind the near stone broke inside a 2s hold with no
+/// dig fire, run 49619405460), so repeat presses while marked are not
+/// pulses — the tick continuation owns firing until release. The mark
+/// refreshes on each repeat and release clears it; the 40-tick window
+/// is only a backstop if a release is ever missed.
+static USING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u128, i64>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+const USING_REPEAT_WINDOW: i64 = 40;
+
+/// How recently a press must have arrived for the held use to still be
+/// running: a held mouse re-sends its block use every 4 ticks at this pin
+/// (the measured 1,2,3,1 dig trace cycles of runs 49640078327 and
+/// 50165478188 under the old 2-tick window), so the window covers one
+/// repeat period plus slack.
+const USING_FRESH_WINDOW: i64 = 6;
+
+/// One standing renderblock ghost.
+struct Ghost {
+    /// The original block's exact state, restored when the ghost is taken back.
+    state: mod_api::BlockState,
+    /// The original block's id, what the client draws.
+    id: String,
+    /// The original state's canonical text (`/setblock`'s form): what the
+    /// client parses back into the exact properties, and what an orphan
+    /// regrows from after a reload.
+    text: String,
+    /// The crack stage last written to the block entity.
+    stage: u8,
+    /// The break style last written: fade keeps the ghost full-size while
+    /// shrink scales it with the stage.
+    fade: bool,
+    /// The server tick counter when the gadget last touched it.
+    seen: u64,
+    /// How many untouched ticks it waits before it regrows: the freeze delay
+    /// of the gadget that last touched it ([`crate::runtime::ghost_idle_ticks`]).
+    idle: u64,
+    /// The player whose gadget stands over it.
+    player: u128,
+}
+
+/// The standing ghosts' map: one entry per (level, cell).
+type GhostCells = std::sync::Mutex<std::collections::HashMap<(LevelRef, Pos), Ghost>>;
+
+/// The standing ghosts by (level, cell): the server half of the renderblock.
+static GHOSTS: std::sync::LazyLock<GhostCells> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// The server tick counter the ghosts age on, bumped by [`sweep_ghosts`].
+static SERVER_TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Write the ghost's payload (the original block id, its exact state text and
+/// the crack stage) into its block entity, which syncs it to the clients that
+/// see the cell. The id is kept beside the text so a client from before the
+/// text existed still draws something.
+fn ghost_write(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: Pos,
+    id: &str,
+    text: &str,
+    stage: u8,
+    fade: bool,
+) {
+    let Some(entity) = host.block_entity(level, pos) else {
+        return;
+    };
+    let mut data = Compound::new();
+    data.insert(crate::ghost::NBT_BLOCK.into(), Tag::String(id.into()));
+    data.insert(crate::ghost::NBT_STATE.into(), Tag::String(text.into()));
+    data.insert(crate::ghost::NBT_STAGE.into(), Tag::Int(i32::from(stage)));
+    data.insert(crate::ghost::NBT_FADE.into(), Tag::Byte(i8::from(fade)));
+    let _ = entity.merge_data(host, data);
+}
+
+/// Keep a ghost standing over `pos` at `stage` for `player`, remembering the
+/// original state the first time. Does nothing when the cell already holds a
+/// ghost (restaged) or when no block is there. `idle` is the timeout the sweep
+/// gives it once untouched.
+fn ghost_place(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: Pos,
+    stage: u8,
+    player: u128,
+    idle: u64,
+    fade: bool,
+) {
+    let now = SERVER_TICKS.load(std::sync::atomic::Ordering::Relaxed);
+    enum Action {
+        Nothing,
+        Restage(u8, String, String, bool),
+        Fresh,
+    }
+    let action = {
+        let stands = level
+            .block(&*host, pos)
+            .is_some_and(|block| block.id(&*host) == crate::ghost::GHOST_BLOCK);
+        let mut ghosts = GHOSTS.lock().expect("ghosts are never poisoned");
+        if !stands {
+            // The cell changed under a remembered ghost (a command, another
+            // break): forget it, never restage a block that is no longer ours.
+            ghosts.remove(&(level, pos));
+        }
+        match ghosts.get_mut(&(level, pos)) {
+            Some(ghost) => {
+                ghost.seen = now;
+                ghost.idle = idle;
+                ghost.player = player;
+                if ghost.stage == stage && ghost.fade == fade {
+                    Action::Nothing
+                } else {
+                    ghost.stage = stage;
+                    ghost.fade = fade;
+                    Action::Restage(stage, ghost.id.clone(), ghost.text.clone(), fade)
+                }
+            }
+            None => Action::Fresh,
+        }
+    };
+    match action {
+        Action::Nothing => {}
+        Action::Restage(stage, id, text, fade) => {
+            ghost_write(host, level, pos, &id, &text, stage, fade)
+        }
+        Action::Fresh => {
+            let Some(state) = level.block_state(&*host, pos) else {
+                return;
+            };
+            let Some(block) = level.block(&*host, pos) else {
+                return;
+            };
+            let id = block.id(&*host);
+            if id == crate::ghost::GHOST_BLOCK {
+                return;
+            }
+            // The exact state as `/setblock` reads it back: the properties
+            // survive into the payload, the draw and a reload's regrow. The
+            // id alone is the fallback when the host cannot serialize it.
+            let text = host.block_state_string(state).unwrap_or_else(|| id.clone());
+            let Some(ghost_state) = host.block_state_id(crate::ghost::GHOST_BLOCK) else {
+                return;
+            };
+            GHOSTS.lock().expect("ghosts are never poisoned").insert(
+                (level, pos),
+                Ghost {
+                    state,
+                    id: id.clone(),
+                    text: text.clone(),
+                    stage,
+                    fade,
+                    seen: now,
+                    idle,
+                    player,
+                },
+            );
+            let _ = level.set_block(host, pos, ghost_state, mod_api::BlockUpdateFlags::CLIENTS);
+            ghost_write(host, level, pos, &id, &text, stage, fade);
+        }
+    }
+}
+
+/// Take the ghost at `pos` back: the original state returns when the cell
+/// still holds the ghost. Safe when none stands.
+fn ghost_restore(host: &mut dyn ServerHost, level: LevelRef, pos: Pos) {
+    let Some(ghost) = GHOSTS
+        .lock()
+        .expect("ghosts are never poisoned")
+        .remove(&(level, pos))
+    else {
+        return;
+    };
+    let stands = level
+        .block(&*host, pos)
+        .is_some_and(|block| block.id(&*host) == crate::ghost::GHOST_BLOCK);
+    if stands {
+        let _ = level.set_block(host, pos, ghost.state, mod_api::BlockUpdateFlags::CLIENTS);
+    }
+}
+
+/// Take back every ghost `player`'s gadget stands over (a release).
+fn ghost_restore_player(host: &mut dyn ServerHost, player: u128) {
+    let cells: Vec<(LevelRef, Pos)> = GHOSTS
+        .lock()
+        .expect("ghosts are never poisoned")
+        .iter()
+        .filter(|(_, ghost)| ghost.player == player)
+        .map(|(cell, _)| *cell)
+        .collect();
+    for (level, pos) in cells {
+        ghost_restore(host, level, pos);
+    }
+}
+
+/// The cells `player`'s gadget left ghosts on in `level`: what the held plane
+/// diff takes back when the plane moves or the countdown fires.
+fn ghosts_of(level: LevelRef, player: u128) -> Vec<Pos> {
+    GHOSTS
+        .lock()
+        .expect("ghosts are never poisoned")
+        .iter()
+        .filter(|((at, _), ghost)| *at == level && ghost.player == player)
+        .map(|((_, pos), _)| *pos)
+        .collect()
+}
+
+/// Age the ghosts once per server tick and regrow the ones no gadget touched
+/// for their idle timeout (the freeze delay, ten ticks by default). Called
+/// from the `server_tick` hook.
+pub(crate) fn sweep_ghosts(host: &mut dyn ServerHost) {
+    let now = SERVER_TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let stale: Vec<(LevelRef, Pos)> = GHOSTS
+        .lock()
+        .expect("ghosts are never poisoned")
+        .iter()
+        .filter(|(_, ghost)| now.saturating_sub(ghost.seen) > ghost.idle)
+        .map(|(cell, _)| *cell)
+        .collect();
+    for (level, pos) in stale {
+        ghost_restore(host, level, pos);
+    }
+}
+
+/// The ghost block entity's own tick: an orphan (a saved world loaded with a
+/// ghost the map does not know) regrows to the block its payload names. Live
+/// ghosts age in [`sweep_ghosts`], which knows their level and exact state, so
+/// this only fires for leftovers.
+pub(crate) fn ghost_tick(
+    host: &mut dyn ServerHost,
+    pos: Pos,
+    entity: &mut mod_api::ModBlockEntityView<'_>,
+) {
+    let known = GHOSTS
+        .lock()
+        .expect("ghosts are never poisoned")
+        .keys()
+        .any(|(_, at)| *at == pos);
+    if known {
+        return;
+    }
+    // The payload's exact state text wins; a ghost saved before it existed
+    // regrows to its id's default state.
+    let state = match entity.nbt.get(&(*crate::ghost::NBT_STATE).into()) {
+        Some(Tag::String(text)) => host.block_state_id(&text.to_string_lossy()),
+        _ => match entity.nbt.get(&(*crate::ghost::NBT_BLOCK).into()) {
+            Some(Tag::String(id)) => host.block_state_id(&id.to_string_lossy()),
+            _ => return,
+        },
+    };
+    let Some(state) = state else {
+        return;
+    };
+    let levels: Vec<LevelRef> = host.levels().list_levels();
+    for level in levels {
+        let holds = level
+            .block(&*host, pos)
+            .is_some_and(|block| block.id(&*host) == crate::ghost::GHOST_BLOCK);
+        if holds {
+            let _ = level.set_block(host, pos, state, mod_api::BlockUpdateFlags::CLIENTS);
+            return;
+        }
+    }
+}
+
+/// Whether a press pulse should fire (not a held repeat), marking the
+/// press time either way.
+fn pulse_allowed(host: &mut dyn ServerHost, player: PlayerRef) -> bool {
+    let now = player
+        .level(&*host)
+        .and_then(|level| level.game_time(&*host))
+        .unwrap_or(0);
+    let mut marks = USING.lock().expect("using marks are never poisoned");
+    let repeated = marks
+        .get(&player.uuid())
+        .is_some_and(|&marked| now - marked < USING_REPEAT_WINDOW);
+    marks.insert(player.uuid(), now);
+    !repeated
+}
+
+/// Ends a held use precision mode stopped (upstream's `stopUsingItem` in its
+/// block countdown) and keeps the held key's repeats from pulsing a fresh
+/// one: upstream's `canMine = false` holds them off until the key is
+/// released, here the repeat window's mark does.
+fn stop_precision_use(host: &mut dyn ServerHost, player: PlayerRef) {
+    if let Some(living) = host.living(player.entity()) {
+        let _ = living.release_using_item(&mut *host);
+    }
+    let now = player
+        .level(&*host)
+        .and_then(|level| level.game_time(&*host))
+        .unwrap_or(0);
+    USING
+        .lock()
+        .expect("using marks are never poisoned")
+        .insert(player.uuid(), now);
+    DIG_STATE
+        .lock()
+        .expect("dig state is never poisoned")
+        .insert(player.uuid(), (None, 0));
+}
+
+/// `ItemPart::release_using` (server only): the held use ended, so the
+/// next press is a fresh pulse again.
+pub(crate) fn release_using(host: HostSide<'_>, event: &mut mod_api::ReleaseUsingEvent<'_>) {
+    let HostSide::Server(host) = host else {
+        return;
+    };
+    let mut player = host.players().acting_player();
+    if player.is_none() {
+        player = (|| {
+            let id = u32::try_from(event.entity?).ok()?;
+            let uuid = host.entity(id)?.uuid(&mut *host)?;
+            host.player(uuid)
+        })();
+    }
+    if let Some(player) = player {
+        let uuid = player.uuid();
+        USING
+            .lock()
+            .expect("using marks are never poisoned")
+            .remove(&uuid);
+        // The held use ended: its ghost goes back to the original block.
+        ghost_restore_player(host, uuid);
+    }
+}
+
+/// Held-use continuation, driven by `on_use_tick`: accumulation runs only
+/// while repeat presses keep the mark fresh (within a few ticks - repeats
+/// arrive every tick or two during a genuine hold, measured via the
+/// dig trace). After release the repeats stop, accumulation halts within
+/// that window (below any countdown), and the stale mark clears the dig
+/// state. Fires through the pulse path when the countdown completes.
+/// Precision mode is the exception that does stop a held use: once a plane
+/// fires, `stop_precision_use` releases it (upstream's `stopUsingItem`).
+pub(crate) fn on_use_tick(host: HostSide<'_>, event: &mut mod_api::OnUseTickEvent<'_>) {
+    let HostSide::Server(host) = host else {
+        return;
+    };
+    if !is_gadget(&event.stack.item().id(&*host)) {
+        return;
+    }
+    let mut player = host.players().acting_player();
+    if player.is_none() {
+        player = (|| {
+            let id = u32::try_from(event.entity?).ok()?;
+            let uuid = host.entity(id)?.uuid(&mut *host)?;
+            host.player(uuid)
+        })();
+    }
+    let Some(player) = player else {
+        return;
+    };
+    let uuid = player.uuid();
+    let now = player
+        .level(&*host)
+        .and_then(|level| level.game_time(&*host))
+        .unwrap_or(0);
+    let fresh = USING
+        .lock()
+        .expect("using marks are never poisoned")
+        .get(&uuid)
+        .is_some_and(|&marked| now - marked <= USING_FRESH_WINDOW);
+    if !fresh {
+        {
+            let mut state = DIG_STATE.lock().expect("dig state is never poisoned");
+            if let Some(entry) = state.get_mut(&uuid) {
+                *entry = (None, 0);
+            }
+        }
+        // No running use: any ghost this player left goes back.
+        ghost_restore_player(host, uuid);
+        return;
+    }
+    let mut hand_is_gadget = |hand: Hand| {
+        ItemPlace::PlayerHand { player: uuid, hand }
+            .stack(&mut *host)
+            .is_some_and(|stack| is_gadget(&stack.item().id(&*host)))
+    };
+    let hand = if hand_is_gadget(Hand::Main) {
+        Some(Hand::Main)
+    } else if hand_is_gadget(Hand::Off) {
+        Some(Hand::Off)
+    } else {
+        None
+    };
+    let Some(hand) = hand else {
+        return;
+    };
+    dig_tick(host, player, hand, event.stack);
+}
+
+/// One held tick for one player: accumulate toward the aimed block's
+/// countdown and fire through the pulse path when it completes.
+fn dig_tick(host: &mut dyn ServerHost, player: PlayerRef, hand: Hand, stack: &ItemStack) {
+    let uuid = player.uuid();
+    let data = custom_data_of(stack);
+    // The ghost's idle timeout is the freeze delay the gadget carries (ten
+    // ticks when unset): a ghost left untouched this long regrows.
+    let ghost_idle = crate::runtime::ghost_idle_ticks(read_freeze_delay(&data));
+    // Precision ends the use once a plane fires (upstream's stopUsingItem in
+    // its countdown); read before the countdown because `fire` edits the stack.
+    let precision = read_precision(&data);
+    // The aimed pick is the beam range, as upstream's `VectorHelper.getLookingAt`
+    // clips it (`MiningGadget.java:422`).
+    let beam = read_beam_range(&data);
+    let hit = player
+        .entity()
+        .pick(&*host, f64::from(beam))
+        .filter(|hit| !hit.miss);
+    let (target, need, plane) = match &hit {
+        Some(hit) => {
+            let face = face_vector(hit.face);
+            let upgrades = read_upgrades(&data);
+            let range = clamp_range(read_range(&data).min(max_range(&upgrades)));
+            let body = player.entity();
+            let facing = facing_from_yaw(f64::from(body.head_yaw(&*host).unwrap_or(0.0)));
+            let player_y = body.position(&*host).map_or(f64::NAN, |at| at[1]);
+            let Some(level) = player.level(&*host) else {
+                return;
+            };
+            // Every legal cell of the plane: the countdown's hardness average
+            // and the cells the ghost stands over are the same set.
+            let size_mode = read_size_mode(&data);
+            let cells: Vec<(Pos, f32)> =
+                collect(hit.block, face, facing, range, size_mode, player_y)
+                    .into_iter()
+                    .filter_map(|pos| {
+                        let candidate = candidate(host, level, pos);
+                        is_valid(&candidate).then_some((pos, candidate.hardness.max(0.0)))
+                    })
+                    .collect();
+            if cells.is_empty() {
+                (None, 0, Vec::new())
+            } else {
+                let hardness: Vec<f32> = cells.iter().map(|(_, of_block)| *of_block).collect();
+                let plane: Vec<Pos> = cells.iter().map(|(pos, _)| *pos).collect();
+                (
+                    Some(hit.block),
+                    break_ticks(
+                        &hardness,
+                        range,
+                        tier(&upgrades, "efficiency_1"),
+                        haste_level(&*host, player),
+                        has_fatigue(&*host, player),
+                    ),
+                    plane,
+                )
+            }
+        }
+        None => (None, 0, Vec::new()),
+    };
+    let (next_target, next_ticks, fire_now) = {
+        let mut state = DIG_STATE.lock().expect("dig state is never poisoned");
+        let entry = state.entry(uuid).or_insert((None, 0));
+        let (next_target, next_ticks, fire_now) =
+            crate::runtime::dig_step(entry.0, entry.1, target, need);
+        *entry = (next_target, next_ticks);
+        (next_target, next_ticks, fire_now)
+    };
+    if std::env::var_os("MG_BEAM_TRACE").is_some() {
+        use std::io::Write as _;
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/opencode/mg-beam-trace.log")
+        {
+            let _ = writeln!(
+                file,
+                "[mg-dig] target={next_target:?} need={need} -> ticks={next_ticks} fire={fire_now}",
+            );
+        }
+    }
+    // The renderblock follows the countdown cell by cell: every standing ghost
+    // the plane no longer holds is taken back (the aim moved, or the countdown
+    // fired), and the whole plane is restaged while it counts. Upstream ghosts
+    // every target; the plane is the set the pulse would break.
+    if let Some(level) = player.level(&*host) {
+        let standing = ghosts_of(level, uuid);
+        let keep: &[Pos] = if fire_now { &[] } else { &plane };
+        for pos in crate::runtime::ghosts_to_restore(&standing, keep) {
+            ghost_restore(host, level, pos);
+        }
+        if !fire_now && crate::runtime::ghost_shown(next_ticks, need) {
+            let stage = crate::runtime::ghost_stage(next_ticks, need);
+            let fade = read_break_style(&data) == BreakStyle::Fade;
+            for pos in &plane {
+                ghost_place(host, level, *pos, stage, uuid, ghost_idle, fade);
+            }
+        }
+    }
+    if fire_now && let Some(hit) = hit {
+        fire(host, player, hand, hit.block, face_vector(hit.face));
+        if crate::runtime::precision_stops(precision, true) {
+            stop_precision_use(host, player);
+        }
+    }
 }
 
 /// `ItemPart::use_item`: a right click in the air ray-casts to the beam range and
@@ -877,14 +1652,40 @@ pub(crate) fn use_in_air(
     host: HostSide<'_>,
     event: &mut UseItemEvent<'_>,
 ) -> Option<InteractionResult> {
-    if let HostSide::Server(host) = host
-        && let Some(player) = host.player(event.player)
-        && let Some(hit) = player.entity().pick(&*host, f64::from(MIN_BEAM_RANGE))
-        && !hit.miss
-    {
-        fire(host, player, event.hand, hit.block, face_vector(hit.face));
+    match host {
+        HostSide::Server(host) => {
+            // Sneak-use is the settings screen's, never a shot (upstream's
+            // shift branch): the click is claimed and nothing fires.
+            if sneaking_server(host, event.player) {
+                return Some(InteractionResult::Success);
+            }
+            if let Some(player) = host.player(event.player)
+                && let Some(hit) = player.entity().pick(
+                    &*host,
+                    f64::from(read_beam_range(&custom_data_of(event.stack))),
+                )
+                && !hit.miss
+                && pulse_allowed(host, player)
+            {
+                // The pulse fired; precision makes it the only plane of this
+                // press (the use ends), otherwise the held ticks continue.
+                let precision = read_precision(&custom_data_of(event.stack));
+                fire(host, player, event.hand, hit.block, face_vector(hit.face));
+                if crate::runtime::precision_stops(precision, true) {
+                    stop_precision_use(host, player);
+                } else if let Some(living) = host.living(player.entity()) {
+                    let _ = living.start_using_item(&mut *host, event.hand);
+                }
+            }
+            Some(InteractionResult::Success)
+        }
+        HostSide::Client(host) => {
+            if sneaking_client(host) {
+                open_settings(host, event.stack);
+            }
+            Some(InteractionResult::Success)
+        }
     }
-    Some(InteractionResult::Success)
 }
 
 /// The gadget's tooltip: its charge, its per-block price and its range.
@@ -998,8 +1799,10 @@ pub(crate) fn add_upgrade(
         held_gadget(host, player).ok_or_else(|| "Hold a Mining Gadget first.".to_owned())?;
     let data = custom_data_of(&stack);
     let mut upgrades = read_upgrades(&data);
-    if name == "clear" {
+    let before = energy_of(&data);
+    let energy = if name == "clear" {
         upgrades.clear();
+        energy_after_extract(&upgrades, before)
     } else {
         // The table's insert rules (duplicate/unknown, silk/fortune cancel):
         // this harness command writes the same list the table would.
@@ -1010,12 +1813,14 @@ pub(crate) fn add_upgrade(
                 }
                 crate::runtime::InsertRefusal::Unknown => format!("{name} is not an upgrade."),
             })?;
-    }
+        energy_after_insert(name, &upgrades, before)
+    };
     // The chosen range never exceeds what the new size allows.
     let range = clamp_range(read_range(&data).min(max_range(&upgrades)));
     edit_held(host, player, |data| {
         write_upgrades(data, &upgrades);
         write_range(data, range);
+        apply_energy(data, energy);
     });
     Ok(format!(
         "Mining Gadget upgrades: {}, per block {}, range {range} of {}.",
@@ -1070,9 +1875,11 @@ pub(crate) fn table_insert(
         return Err(format!("You are not carrying upgrade_{name}."));
     }
     let range = clamp_range(read_range(&data).min(max_range(&next)));
+    let energy = energy_after_insert(name, &next, energy_of(&data));
     edit_held(host, player, |data| {
         write_upgrades(data, &next);
         write_range(data, range);
+        apply_energy(data, energy);
     });
     Ok(format!(
         "Modification Table: installed {name} from your inventory."
@@ -1095,9 +1902,11 @@ pub(crate) fn table_extract(
     let next = crate::runtime::apply_extract(&upgrades, name)
         .map_err(|_| format!("The gadget does not have {name}."))?;
     let range = clamp_range(read_range(&data).min(max_range(&next)));
+    let energy = energy_after_extract(&next, energy_of(&data));
     edit_held(host, player, |data| {
         write_upgrades(data, &next);
         write_range(data, range);
+        apply_energy(data, energy);
     });
     let card_id = format!("mininggadgets:upgrade_{name}");
     if let Some(key) = resolve_item_key(host, &card_id) {
@@ -1464,6 +2273,528 @@ pub(crate) fn drain_magnet(host: &mut dyn ServerHost) {
     });
 }
 
+// ---------------------------------------------------------------------------
+// The standalone settings screen (the gadget's own mod screen)
+// ---------------------------------------------------------------------------
+
+/// The mod screen's id: every mod screen belongs to its mod, so the screen
+/// hooks check it is ours before drawing or taking input.
+pub(crate) const SETTINGS_SCREEN: &str = "mininggadgets";
+
+/// The one channel the settings screen sends its presses on.
+pub(crate) const SETTINGS_CHANNEL: &str = "mininggadgets:settings";
+
+/// The screen's local copy of the held gadget: what it draws and edits
+/// optimistically. Only the server writes the real stack (the payload
+/// handler below), since a client cannot write its own inventory.
+struct SettingsGui {
+    /// The mining range the Size button last showed.
+    range: i32,
+    /// The upgrade list the toggle squares shade.
+    upgrades: Vec<UpgradeEntry>,
+    /// The beam range the slider last showed.
+    beam: i32,
+    /// The freeze delay its slider last showed (0 = the ten-tick default).
+    freeze: i32,
+    /// The plane shape the Mode button last showed.
+    mode: SizeMode,
+    /// The precision flag its button last showed.
+    precision: bool,
+    /// Which page of the screen is drawn.
+    page: SettingsPage,
+    /// The laser's outer colour the visuals sliders edit.
+    outer: i32,
+    /// The laser's inner colour.
+    inner: i32,
+    /// The ghost break style the visuals button toggles.
+    break_style: BreakStyle,
+}
+
+/// The settings screen's two pages: the main controls, and the visuals menu
+/// (upstream's second screen, `MiningVisualsScreen`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsPage {
+    Main,
+    Visuals,
+}
+
+/// The open settings screen's state; `None` until one opens.
+static SETTINGS_GUI: std::sync::Mutex<Option<SettingsGui>> = std::sync::Mutex::new(None);
+
+/// No settings slider is being dragged.
+const DRAG_NONE: u8 = 0;
+/// The beam-range slider is dragged (a press on its track held it).
+const DRAG_BEAM: u8 = 1;
+/// The freeze-delay slider is dragged.
+const DRAG_FREEZE: u8 = 2;
+/// The first colour slider is dragged; slider `i` is `DRAG_COLOR + i`.
+const DRAG_COLOR: u8 = 3;
+
+/// Which settings slider a press is holding, one `DRAG_*` value: the release
+/// sends that slider's final value.
+static SETTINGS_DRAG: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(DRAG_NONE);
+
+/// Whether the client's own player is sneaking: upstream opens its settings
+/// screen on a sneak-use (`Player.isSecondaryUseActive`).
+fn sneaking_client(client: &dyn ClientHost) -> bool {
+    client
+        .local_player()
+        .and_then(|player| player.is_secondary_use_active(client))
+        .unwrap_or(false)
+}
+
+/// Whether the acting player is sneaking, read on the server from the synced
+/// shift flag (the same `Player.isSecondaryUseActive`).
+fn sneaking_server(server: &mut dyn ServerHost, uuid: u128) -> bool {
+    server
+        .player(uuid)
+        .and_then(|player| player.is_secondary_use_active(&*server))
+        .unwrap_or(false)
+}
+
+/// Opens the settings screen on `stack` (client): the screen's local copy is
+/// read from the held gadget, then the mod screen is shown.
+fn open_settings(host: &mut dyn ClientHost, stack: &ItemStack) {
+    let data = custom_data_of(stack);
+    let upgrades = read_upgrades(&data);
+    let range = clamp_range(read_range(&data).min(max_range(&upgrades)));
+    let beam = read_beam_range(&data);
+    let freeze = read_freeze_delay(&data);
+    let mode = read_size_mode(&data);
+    let precision = read_precision(&data);
+    let (outer, inner) = read_colours(&data);
+    let break_style = read_break_style(&data);
+    if let Ok(mut gui) = SETTINGS_GUI.lock() {
+        *gui = Some(SettingsGui {
+            range,
+            upgrades,
+            beam,
+            freeze,
+            mode,
+            precision,
+            page: SettingsPage::Main,
+            outer,
+            inner,
+            break_style,
+        });
+    }
+    host.mod_screen_open(SETTINGS_SCREEN);
+}
+
+/// Draws the settings screen while it is the open mod screen: the panel, the
+/// Size and Mode buttons' labels, the beam-range and freeze-delay sliders, the
+/// Precision button and one shaded square per toggleable upgrade.
+pub(crate) fn settings_render(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
+    if host.mod_screen() != Some(SETTINGS_SCREEN) {
+        return;
+    }
+    let Ok(gui) = SETTINGS_GUI.lock() else {
+        return;
+    };
+    let Some(gui) = gui.as_ref() else {
+        return;
+    };
+    let draw = &mut *event.draw;
+    draw.fill(SETTINGS_PANEL, 0xE018_1410);
+    if gui.page == SettingsPage::Visuals {
+        // Upstream's second screen (`MiningVisualsScreen`): the six colour
+        // sliders, the two-colour preview and the break-style button.
+        draw.text("Visual Settings", [16.0, 12.0], 0xFFFF_FFFF, false);
+        draw.text("Outer", [16.0, 24.0], 0xFFFF_D040, false);
+        draw.text("Inner", [126.0, 24.0], 0xFFFF_D040, false);
+        for index in 0..VISUALS_SLIDERS.len() {
+            let [x, y, width, height] = visual_slider(index);
+            draw.fill([x, y, width, height], 0xFF40_4040);
+            let value = visual_value(index, gui.outer, gui.inner);
+            let knob = visual_slider_x(index, value);
+            draw.fill([knob - 2.0, y - 1.0, 4.0, height + 2.0], 0xFFFF_D040);
+            draw.text(
+                &format!("{value}"),
+                [x + width + 4.0, y],
+                0xFFFF_FFFF,
+                false,
+            );
+        }
+        // The preview: the inner colour over the outer, as upstream fills it.
+        draw.fill(
+            crate::runtime::VISUALS_PREVIEW_OUTER,
+            crate::runtime::colour_argb(gui.outer),
+        );
+        draw.fill(
+            crate::runtime::VISUALS_PREVIEW_INNER,
+            crate::runtime::colour_argb(gui.inner),
+        );
+        let [bx, by, _, _] = VISUALS_BREAK_RECT;
+        draw.fill(VISUALS_BREAK_RECT, 0xFF30_3030);
+        draw.text(
+            &format!("Break: {}", break_style_label(gui.break_style)),
+            [bx + 4.0, by + 3.0],
+            0xFFFF_D040,
+            false,
+        );
+        let [kx, ky, _, _] = VISUALS_BACK_RECT;
+        draw.fill(VISUALS_BACK_RECT, 0xFF30_3030);
+        draw.text("Back", [kx + 4.0, ky + 3.0], 0xFFFF_D040, false);
+        return;
+    }
+    draw.text("Mining Gadget Settings", [16.0, 12.0], 0xFFFF_FFFF, false);
+    draw.text(
+        &settings_size_label(gui.range),
+        [22.0, 32.0],
+        0xFFFF_D040,
+        false,
+    );
+    // The Mode button, upstream's size-mode cycle (its label is the mode's
+    // tooltip text).
+    let [mode_x, mode_y, _, _] = SETTINGS_MODE_RECT;
+    draw.text(
+        &format!("Mode: {}", gui.mode.label()),
+        [mode_x + 6.0, mode_y + 4.0],
+        0xFFFF_D040,
+        false,
+    );
+    // The beam-range slider: the track, its knob at the value's step and the
+    // value's label beside it (upstream's `tooltip.screen.range` slider).
+    let beam_max = beam_max_range(&gui.upgrades);
+    let [track_x, track_y, track_w, track_h] = SETTINGS_BEAM_SLIDER;
+    draw.fill(SETTINGS_BEAM_SLIDER, 0xFF40_4040);
+    let knob_x = beam_slider_x(gui.beam, beam_max);
+    draw.fill(
+        [knob_x - 2.0, track_y - 1.0, 4.0, track_h + 2.0],
+        0xFFFF_D040,
+    );
+    draw.text(
+        &format!("Beam range: {} of {beam_max}", gui.beam),
+        [track_x + track_w + 6.0, track_y + 1.0],
+        0xFFFF_FFFF,
+        false,
+    );
+    for (index, name) in TOGGLEABLE_UPGRADES.iter().enumerate() {
+        let colour = match upgrade_toggle_state(&gui.upgrades, name) {
+            2 => 0xFF40_FF40,
+            1 => 0xFF80_8080,
+            _ => 0xFF30_3030,
+        };
+        draw.fill(settings_square_rect(index), colour);
+    }
+    // The Precision button, upstream's precision-mode control: a filled
+    // target with the flag's state (bright while on).
+    draw.fill(SETTINGS_PRECISION_RECT, 0xFF30_3030);
+    draw.text(
+        &settings_precision_label(gui.precision),
+        [
+            SETTINGS_PRECISION_RECT[0] + 3.0,
+            SETTINGS_PRECISION_RECT[1] + 2.0,
+        ],
+        if gui.precision {
+            0xFF40_FF40
+        } else {
+            0xFFA0_A0A0
+        },
+        false,
+    );
+    // The freeze-delay slider: the ghost idle timeout, upstream's second
+    // slider on the settings screen (`freezeDelaySlider`), under the squares.
+    let [freeze_x, freeze_y, freeze_w, freeze_h] = SETTINGS_FREEZE_SLIDER;
+    draw.fill(SETTINGS_FREEZE_SLIDER, 0xFF40_4040);
+    let freeze_knob = freeze_slider_x(gui.freeze);
+    draw.fill(
+        [freeze_knob - 2.0, freeze_y - 1.0, 4.0, freeze_h + 2.0],
+        0xFFFF_D040,
+    );
+    draw.text(
+        &format!("Freeze: {}", gui.freeze),
+        [freeze_x + freeze_w + 6.0, freeze_y + 1.0],
+        0xFFFF_FFFF,
+        false,
+    );
+    // The Visuals button: upstream's second screen, the colours and the
+    // break style.
+    let [vx, vy, _, _] = SETTINGS_VISUALS_RECT;
+    draw.fill(SETTINGS_VISUALS_RECT, 0xFF30_3030);
+    draw.text("Visuals", [vx + 4.0, vy + 3.0], 0xFFFF_D040, false);
+}
+
+/// Queues one settings press to the server (the client cannot write its own
+/// inventory; the payload handler below owns the stack's write).
+fn queue_settings(host: &dyn ClientHost, press: SettingsPress) {
+    queue_payload(host, &settings_payload(press));
+}
+
+/// Queues one payload text on the settings channel.
+fn queue_payload(host: &dyn ClientHost, payload: &str) {
+    let id = PayloadId(SETTINGS_CHANNEL.to_owned());
+    let text = payload.to_owned();
+    if let Ok(bytes) = mod_api::encode_payload(&text, mod_api::PAYLOAD_DECODE_BUDGET) {
+        let _ = host.queue_payload_to_server(&id, PayloadBytes(bytes));
+    }
+}
+
+/// Takes a press on the settings screen: a press on the beam slider starts a
+/// drag (the release sends its value), any other pressed control's rule runs
+/// on the local copy and the press is queued to the server.
+pub(crate) fn settings_press(
+    host: &dyn ClientHost,
+    event: &mut ScreenMouseButtonPressedPreEvent<'_>,
+) -> Flow {
+    if host.mod_screen() != Some(SETTINGS_SCREEN) || event.button != 0 {
+        return Flow::Continue;
+    }
+    let Ok(mut gui) = SETTINGS_GUI.lock() else {
+        return Flow::Continue;
+    };
+    let Some(gui) = gui.as_mut() else {
+        return Flow::Continue;
+    };
+    if gui.page == SettingsPage::Visuals {
+        let Some(press) = visual_press_at(event.screen.mouse) else {
+            return Flow::Continue;
+        };
+        match press {
+            VisualPress::Slider(index, value) => {
+                let (outer, inner) = visual_with(index, gui.outer, gui.inner, value);
+                gui.outer = outer;
+                gui.inner = inner;
+                SETTINGS_DRAG.store(
+                    DRAG_COLOR + index as u8,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+            VisualPress::BreakType => {
+                gui.break_style = match gui.break_style {
+                    BreakStyle::Shrink => BreakStyle::Fade,
+                    BreakStyle::Fade => BreakStyle::Shrink,
+                };
+                queue_payload(host, "breaktype");
+            }
+            VisualPress::Back => gui.page = SettingsPage::Main,
+        }
+        event.cancelled = true;
+        return Flow::Cancel;
+    }
+    // The sliders first: their tracks are ranges, not buttons.
+    let beam_max = beam_max_range(&gui.upgrades);
+    if let Some(value) = beam_press_at(event.screen.mouse, beam_max) {
+        gui.beam = value;
+        SETTINGS_DRAG.store(DRAG_BEAM, std::sync::atomic::Ordering::Relaxed);
+        event.cancelled = true;
+        return Flow::Cancel;
+    }
+    if let Some(value) = freeze_press_at(event.screen.mouse) {
+        gui.freeze = value;
+        SETTINGS_DRAG.store(DRAG_FREEZE, std::sync::atomic::Ordering::Relaxed);
+        event.cancelled = true;
+        return Flow::Cancel;
+    }
+    let Some(press) = settings_press_at(event.screen.mouse) else {
+        return Flow::Continue;
+    };
+    if press == SettingsPress::Visuals {
+        // The visuals page is client state: no payload, the page just opens.
+        gui.page = SettingsPage::Visuals;
+        event.cancelled = true;
+        return Flow::Cancel;
+    }
+    if press == SettingsPress::Mode {
+        // The mode has no entry in the range/upgrade rules: cycle the local
+        // copy and let the server write the component.
+        gui.mode = gui.mode.next();
+        queue_settings(host, press);
+        event.cancelled = true;
+        return Flow::Cancel;
+    }
+    if press == SettingsPress::Precision {
+        // The precision flag is the held use's rule, not the range/upgrade
+        // pair: flip the local copy and let the server write the component.
+        gui.precision = !gui.precision;
+        queue_settings(host, press);
+        event.cancelled = true;
+        return Flow::Cancel;
+    }
+    let (range, upgrades) = settings_apply(press, gui.range, &gui.upgrades);
+    gui.range = range;
+    gui.upgrades = upgrades;
+    gui.beam = gui.beam.min(beam_max_range(&gui.upgrades));
+    queue_settings(host, press);
+    event.cancelled = true;
+    Flow::Cancel
+}
+
+/// A pointer movement with the left button held over the settings screen:
+/// while a slider is dragged its value follows the pointer.
+pub(crate) fn settings_drag(
+    host: &dyn ClientHost,
+    event: &mut mod_api::ScreenMouseDraggedPreEvent<'_>,
+) -> Flow {
+    if host.mod_screen() != Some(SETTINGS_SCREEN) || event.button != 0 {
+        return Flow::Continue;
+    }
+    let drag = SETTINGS_DRAG.load(std::sync::atomic::Ordering::Relaxed);
+    if drag == DRAG_NONE {
+        return Flow::Continue;
+    }
+    let Ok(mut gui) = SETTINGS_GUI.lock() else {
+        return Flow::Continue;
+    };
+    let Some(gui) = gui.as_mut() else {
+        return Flow::Continue;
+    };
+    if drag == DRAG_FREEZE {
+        gui.freeze = freeze_from_slider(event.screen.mouse[0]);
+    } else if drag >= DRAG_COLOR {
+        let index = usize::from(drag - DRAG_COLOR);
+        let value = visual_from_slider(index, event.screen.mouse[0]);
+        let (outer, inner) = visual_with(index, gui.outer, gui.inner, value);
+        gui.outer = outer;
+        gui.inner = inner;
+    } else {
+        gui.beam = beam_from_slider(event.screen.mouse[0], beam_max_range(&gui.upgrades));
+    }
+    event.cancelled = true;
+    Flow::Cancel
+}
+
+/// The left button released over the settings screen: a dragged slider sends
+/// its final value to the server and the drag ends.
+pub(crate) fn settings_release(
+    host: &dyn ClientHost,
+    event: &mut mod_api::ScreenMouseButtonReleasedPreEvent<'_>,
+) -> Flow {
+    if host.mod_screen() != Some(SETTINGS_SCREEN) || event.button != 0 {
+        return Flow::Continue;
+    }
+    let drag = SETTINGS_DRAG.swap(DRAG_NONE, std::sync::atomic::Ordering::Relaxed);
+    if drag == DRAG_NONE {
+        return Flow::Continue;
+    }
+    let Ok(mut gui) = SETTINGS_GUI.lock() else {
+        return Flow::Continue;
+    };
+    let Some(gui) = gui.as_mut() else {
+        return Flow::Continue;
+    };
+    if drag >= DRAG_COLOR {
+        // A colour slider: follow the pointer one last time, then send it.
+        let index = usize::from(drag - DRAG_COLOR);
+        let value = visual_from_slider(index, event.screen.mouse[0]);
+        let (outer, inner) = visual_with(index, gui.outer, gui.inner, value);
+        gui.outer = outer;
+        gui.inner = inner;
+        if let Some(text) = visual_payload(VisualPress::Slider(index, value)) {
+            queue_payload(host, &text);
+        }
+        event.cancelled = true;
+        return Flow::Cancel;
+    }
+    let press = if drag == DRAG_FREEZE {
+        gui.freeze = freeze_from_slider(event.screen.mouse[0]);
+        SettingsPress::Freeze(gui.freeze)
+    } else {
+        gui.beam = beam_from_slider(event.screen.mouse[0], beam_max_range(&gui.upgrades));
+        SettingsPress::Beam(gui.beam)
+    };
+    queue_settings(host, press);
+    event.cancelled = true;
+    Flow::Cancel
+}
+
+/// Registers the settings channel (`register`): the client queues a press,
+/// the server applies it to the held gadget.
+pub(crate) fn register_settings_channel(registrar: &mut dyn Registrar) {
+    let mut payloads = registrar.payload_handlers();
+    let mut view = payloads.registrar("1");
+    let id = PayloadId(SETTINGS_CHANNEL.to_owned());
+    let _token =
+        view.play_to_server_typed::<String>(id, |text, context| apply_settings(&text, context));
+}
+
+/// A queued press reaching the server: the one place the held gadget's range,
+/// upgrade list, beam range, freeze delay and plane shape are written, since a
+/// client cannot write its own inventory.
+fn apply_settings(text: &str, context: &mut dyn IPayloadContext) -> Result<(), String> {
+    let player = context.player().map_err(|error| format!("{error:?}"))?;
+    let host = context
+        .server_host()
+        .map_err(|error| format!("{error:?}"))?;
+    let Some(stack) = held_gadget(&mut *host, player) else {
+        return Err("no mining gadget in the main hand".to_owned());
+    };
+    let data = custom_data_of(&stack);
+    if let Some(press) = visual_press_from_payload(text) {
+        let (outer, inner) = read_colours(&data);
+        return match press {
+            VisualPress::Slider(index, value) => {
+                let (outer, inner) = visual_with(index, outer, inner, value);
+                let write = |data: &mut Compound| write_colours(data, outer, inner);
+                if edit_held(&mut *host, player, write) {
+                    Ok(())
+                } else {
+                    Err("the gadget could not be written".to_owned())
+                }
+            }
+            VisualPress::BreakType => {
+                let style = match read_break_style(&data) {
+                    BreakStyle::Shrink => BreakStyle::Fade,
+                    BreakStyle::Fade => BreakStyle::Shrink,
+                };
+                let write = |data: &mut Compound| write_break_style(data, style);
+                if edit_held(&mut *host, player, write) {
+                    Ok(())
+                } else {
+                    Err("the gadget could not be written".to_owned())
+                }
+            }
+            VisualPress::Back => Err("the back button is client-only".to_owned()),
+        };
+    }
+    let Some(press) = settings_press_from_payload(text) else {
+        return Err("the settings screen sent an unknown press".to_owned());
+    };
+    let upgrades = read_upgrades(&data);
+    if press == SettingsPress::Mode {
+        let mode = read_size_mode(&data).next();
+        return if edit_held(&mut *host, player, |data| write_size_mode(data, mode)) {
+            Ok(())
+        } else {
+            Err("the gadget could not be written".to_owned())
+        };
+    }
+    if press == SettingsPress::Precision {
+        let precision = !read_precision(&data);
+        return if edit_held(&mut *host, player, |data| write_precision(data, precision)) {
+            Ok(())
+        } else {
+            Err("the gadget could not be written".to_owned())
+        };
+    }
+    if let SettingsPress::Beam(value) = press {
+        let beam = value.clamp(1, beam_max_range(&upgrades));
+        return if edit_held(&mut *host, player, |data| write_beam_range(data, beam)) {
+            Ok(())
+        } else {
+            Err("the gadget could not be written".to_owned())
+        };
+    }
+    if let SettingsPress::Freeze(value) = press {
+        let delay = value.clamp(FREEZE_DELAY_MIN, FREEZE_DELAY_MAX);
+        return if edit_held(&mut *host, player, |data| write_freeze_delay(data, delay)) {
+            Ok(())
+        } else {
+            Err("the gadget could not be written".to_owned())
+        };
+    }
+    let range = clamp_range(read_range(&data).min(max_range(&upgrades)));
+    let (range, upgrades) = settings_apply(press, range, &upgrades);
+    if edit_held(&mut *host, player, |data| {
+        write_upgrades(data, &upgrades);
+        write_range(data, range);
+    }) {
+        Ok(())
+    } else {
+        Err("the gadget could not be written".to_owned())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1554,6 +2885,52 @@ mod tests {
     }
 
     #[test]
+    fn the_beam_range_round_trips_and_clamps_to_the_size_tier() {
+        let mut data = Compound::new();
+        assert_eq!(read_beam_range(&data), 5, "upstream's MIN_RANGE default");
+        write_beam_range(&mut data, 3);
+        assert_eq!(read_beam_range(&data), 3);
+        assert_eq!(at(&data, BEAM_RANGE), Some(&Tag::Int(3)));
+        write_beam_range(&mut data, 5);
+        assert!(
+            at(&data, BEAM_RANGE).is_none(),
+            "the default is stored as no key at all"
+        );
+        // A saved value above the installed maximum reads clamped: no size
+        // upgrade allows 5, size_1 allows 10.
+        data.insert(BEAM_RANGE.into(), Tag::Int(99));
+        assert_eq!(read_beam_range(&data), 5);
+        write_upgrades(&mut data, &upgrades(&["size_1"]));
+        assert_eq!(read_beam_range(&data), 10);
+        // Below the slider's floor reads 1.
+        data.insert(BEAM_RANGE.into(), Tag::Int(-4));
+        assert_eq!(read_beam_range(&data), 1);
+    }
+
+    #[test]
+    fn the_freeze_delay_round_trips_and_clamps_to_the_sliders_range() {
+        let mut data = Compound::new();
+        assert_eq!(
+            read_freeze_delay(&data),
+            0,
+            "upstream's default is no delay"
+        );
+        write_freeze_delay(&mut data, 4);
+        assert_eq!(read_freeze_delay(&data), 4);
+        assert_eq!(at(&data, FREEZE_DELAY), Some(&Tag::Int(4)));
+        write_freeze_delay(&mut data, 0);
+        assert!(
+            at(&data, FREEZE_DELAY).is_none(),
+            "the default removes the key, as write_range does"
+        );
+        // Past either end of the slider reads its end.
+        data.insert(FREEZE_DELAY.into(), Tag::Int(99));
+        assert_eq!(read_freeze_delay(&data), 10);
+        data.insert(FREEZE_DELAY.into(), Tag::Int(-4));
+        assert_eq!(read_freeze_delay(&data), 0);
+    }
+
+    #[test]
     fn the_charge_is_the_zero_point_one_key_and_zero_removes_it() {
         let mut data = Compound::new();
         assert_eq!(energy_of(&data), 0, "an uncharged gadget reads empty");
@@ -1596,8 +2973,51 @@ mod tests {
         assert_eq!(
             sight.line(),
             "Mining Gadget: 2000000/2000000 FE, per block 200, range 1 of 1, \
-             upgrades battery_1, t=42"
+             upgrades battery_1, beam 5, mode auto, precision off, t=42, colors FF0000/FFFFFF, break shrink"
         );
+    }
+
+    #[test]
+    fn the_precision_flag_round_trips_and_defaults_to_off() {
+        let mut data = Compound::new();
+        assert!(
+            !read_precision(&data),
+            "upstream getPrecisionMode defaults false"
+        );
+        write_precision(&mut data, true);
+        assert!(read_precision(&data));
+        assert_eq!(at(&data, PRECISION), Some(&Tag::Byte(1)));
+        write_precision(&mut data, false);
+        assert!(
+            at(&data, PRECISION).is_none(),
+            "the default is stored as no key at all"
+        );
+        assert!(!read_precision(&data));
+        // A byte of 0 and a non-byte both read off.
+        data.insert(PRECISION.into(), Tag::Byte(0));
+        assert!(!read_precision(&data));
+        data.insert(PRECISION.into(), Tag::Int(1));
+        assert!(!read_precision(&data));
+    }
+
+    #[test]
+    fn the_size_mode_round_trips_and_defaults_to_auto() {
+        let mut data = Compound::new();
+        assert_eq!(read_size_mode(&data), SizeMode::Auto);
+        write_size_mode(&mut data, SizeMode::Pathway);
+        assert_eq!(read_size_mode(&data), SizeMode::Pathway);
+        assert_eq!(at(&data, SIZE_MODE), Some(&Tag::String("pathway".into())));
+        write_size_mode(&mut data, SizeMode::Normal);
+        assert_eq!(read_size_mode(&data), SizeMode::Normal);
+        write_size_mode(&mut data, SizeMode::Auto);
+        assert!(
+            at(&data, SIZE_MODE).is_none(),
+            "the default is stored as no key at all"
+        );
+        data.insert(SIZE_MODE.into(), Tag::String("nonsense".into()));
+        assert_eq!(read_size_mode(&data), SizeMode::Auto);
+        data.insert(SIZE_MODE.into(), Tag::Int(2));
+        assert_eq!(read_size_mode(&data), SizeMode::Auto, "not a string");
     }
 
     #[test]
@@ -1727,12 +3147,18 @@ mod tests {
             cost: cost_per_block(&[]),
             range: 1,
             max_range: 1,
+            beam: 5,
+            mode: SizeMode::Auto,
+            precision: false,
             upgrades: Vec::new(),
+            outer: LASER_OUTER_DEFAULT,
+            inner: LASER_INNER_DEFAULT,
+            break_style: BreakStyle::Shrink,
             time: 168,
         };
         assert_eq!(
             sight.line(),
-            "Mining Gadget: 10000/1000000 FE, per block 200, range 1 of 1, upgrades empty, t=168"
+            "Mining Gadget: 10000/1000000 FE, per block 200, range 1 of 1, upgrades empty, beam 5, mode auto, precision off, t=168, colors FF0000/FFFFFF, break shrink"
         );
         assert_eq!(sight.cost, BASE_COST, "the base price of one block");
         let upgraded = Sight {
@@ -1740,13 +3166,19 @@ mod tests {
             cost: cost_per_block(&upgrades(&["silk", "fortune_2"])),
             range: 3,
             max_range: 3,
+            beam: 5,
+            mode: SizeMode::Normal,
+            precision: true,
             upgrades: upgrades(&["silk", "fortune_2", "size_1"]),
+            outer: LASER_OUTER_DEFAULT,
+            inner: LASER_INNER_DEFAULT,
+            break_style: BreakStyle::Shrink,
             time: 1032,
         };
         assert_eq!(
             upgraded.line(),
             "Mining Gadget: 8200/1000000 FE, per block 360, range 3 of 3, upgrades silk, \
-             fortune_2, size_1, t=1032"
+             fortune_2, size_1, beam 5, mode normal, precision on, t=1032, colors FF0000/FFFFFF, break shrink"
         );
         assert_eq!(
             tier(&upgrades(&["fortune_2"]), "fortune_1"),
@@ -1767,7 +3199,7 @@ mod tests {
         assert_eq!(
             sight.line(),
             "Mining Gadget: 9800/1000000 FE, per block 300, range 1 of 1, upgrades silk, range_2, \
-             t=527"
+             beam 5, mode auto, precision off, t=527, colors FF0000/FFFFFF, break shrink"
         );
         let mut sized = energy_data();
         write_upgrades(&mut sized, &upgrades(&["silk", "range_2", "size_2"]));
@@ -1775,9 +3207,34 @@ mod tests {
         assert_eq!(
             sight.line(),
             "Mining Gadget: 9800/1000000 FE, per block 300, range 3 of 5, upgrades silk, range_2, \
-             size_2, t=1032"
+             size_2, beam 5, mode auto, precision off, t=1032, colors FF0000/FFFFFF, break shrink"
         );
         assert_eq!(sight.energy, energy_of(&sized));
         assert_eq!(sight.cost, cost_per_block(&read_upgrades(&sized)));
+    }
+
+    #[test]
+    fn the_laser_colours_and_break_style_round_trip() {
+        let mut data = Compound::new();
+        assert_eq!(
+            read_colours(&data),
+            (LASER_OUTER_DEFAULT, LASER_INNER_DEFAULT)
+        );
+        assert_eq!(read_break_style(&data), BreakStyle::Shrink);
+        write_colours(&mut data, 0x00FF00, 0xFF00FF);
+        write_break_style(&mut data, BreakStyle::Fade);
+        assert_eq!(read_colours(&data), (0x00FF00, 0xFF00FF));
+        assert_eq!(read_break_style(&data), BreakStyle::Fade);
+        write_colours(&mut data, LASER_OUTER_DEFAULT, LASER_INNER_DEFAULT);
+        write_break_style(&mut data, BreakStyle::Shrink);
+        assert_eq!(
+            read_colours(&data),
+            (LASER_OUTER_DEFAULT, LASER_INNER_DEFAULT)
+        );
+        assert_eq!(read_break_style(&data), BreakStyle::Shrink);
+        assert!(
+            !data.contains_key(&COLOR_OUTER.into()),
+            "the default removes the key"
+        );
     }
 }
