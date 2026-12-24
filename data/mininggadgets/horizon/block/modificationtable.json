@@ -1,5 +1,5 @@
 {
-  "template": "minecraft:lever",
+  "template": "minecraft:barrel",
   "properties": {
     "hardness": 2.0,
     "explosion_resistance": 6.0
@@ -8,49 +8,28 @@
     "facing": "north"
   },
   "shapes": {
-    "property": "facing",
-    "values": {
-      "north": [
-        [
-          0,
-          0,
-          0,
-          1,
-          1,
-          1
-        ]
-      ],
-      "south": [
-        [
-          0,
-          0,
-          0,
-          1,
-          1,
-          1
-        ]
-      ],
-      "east": [
-        [
-          0,
-          0,
-          0,
-          1,
-          1,
-          1
-        ]
-      ],
-      "west": [
-        [
-          0,
-          0,
-          0,
-          1,
-          1,
-          1
-        ]
+    "default": [
+      [
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0
       ]
-    }
+    ]
+  },
+  "collision_shapes": {
+    "default": [
+      [
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0
+      ]
+    ]
   },
   "item": true
 }

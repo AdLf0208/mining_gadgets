@@ -285,26 +285,21 @@ def main() -> None:
         {"parent": "minecraft:block/light_14"},
     )
 
-    # 8. The modification table declaration and loot (0.2.8): declared from
-    #    the lever template (facing + placement-facing behaviour, no block
-    #    entity - the subset lands no menu yet) with a full-cube shape per
-    #    facing; upstream strength(2.0f) is hardness 2.0 / resistance 6.0.
+    # 8. The modification table declaration and loot (0.2.8 subset, 0.2.9
+    #    menu): declared from the barrel template (facing + block-entity
+    #    template class the menu's BE hangs off) with a full-cube shape;
+    #    upstream strength(2.0f) is hardness 2.0 / resistance 6.0.
     write_json(
         CONTENT / f"data/{MOD}/horizon/block/modificationtable.json",
         {
-            "template": "minecraft:lever",
+            "template": "minecraft:barrel",
             "properties": {
                 "hardness": 2.0,
                 "explosion_resistance": 6.0,
             },
             "default_state": {"facing": "north"},
-            "shapes": {
-                "property": "facing",
-                "values": {
-                    direction: [[0, 0, 0, 1, 1, 1]]
-                    for direction in ("north", "south", "east", "west")
-                },
-            },
+            "shapes": {"default": [[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]]},
+            "collision_shapes": {"default": [[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]]},
             "item": True,
         },
     )
@@ -312,23 +307,22 @@ def main() -> None:
         CONTENT / f"assets/{MOD}/items/modificationtable.json",
         {"model": {"type": "minecraft:model", "model": f"{MOD}:item/modificationtable"}},
     )
-    # The jar's blockstate only keys `facing`, but the lever template's
-    # states also carry `face` and `powered` - uncovered tuples refuse the
-    # content root ("unknown property value tuple", met in game). Generate
-    # every tuple, rotating the model by facing as the jar's variants do.
+    # The jar's blockstate only keys `facing`, but the barrel template's
+    # states also carry `open` - uncovered tuples refuse the content root
+    # ("unknown property value tuple", met in game). Generate every tuple
+    # (facing x open), rotating the model by facing as the jar's do.
     table_variants = {}
-    for face in ("floor", "ceiling", "wall"):
-        for facing, y in (
-            ("north", None),
-            ("east", 90),
-            ("south", 180),
-            ("west", 270),
-        ):
-            for powered in ("false", "true"):
-                variant = {"model": f"{MOD}:block/modificationtable"}
-                if y is not None:
-                    variant["y"] = y
-                table_variants[f"face={face},facing={facing},powered={powered}"] = variant
+    for facing, y in (
+        ("north", None),
+        ("east", 90),
+        ("south", 180),
+        ("west", 270),
+    ):
+        for open_ in ("false", "true"):
+            variant = {"model": f"{MOD}:block/modificationtable"}
+            if y is not None:
+                variant["y"] = y
+            table_variants[f"facing={facing},open={open_}"] = variant
     write_json(
         CONTENT / f"assets/{MOD}/blockstates/modificationtable.json",
         {"variants": table_variants},
@@ -347,6 +341,14 @@ def main() -> None:
             ],
             "random_sequence": f"{MOD}:blocks/modificationtable",
         },
+    )
+    # The menu type declaration (0.2.9): without a content menu type the
+    # engine filters the container's menu away (`native_containers` keeps
+    # `menu` only when a registered menu type's slot count matches), and
+    # the table opened nothing in game (hosted runs 49532495977..49545121019).
+    write_json(
+        CONTENT / f"data/{MOD}/horizon/menu/modificationtable.json",
+        {"slots": 31, "data_slots": 11},
     )
 
     carried = sum(
